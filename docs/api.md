@@ -16,7 +16,7 @@ wraps it.
 | `POST` | `/v1/sandboxes` | Create a sandbox, or return the one an alias already has |
 | `GET` | `/v1/sandboxes/{id}` | One sandbox |
 | `GET` | `/v1/sandboxes` | The sandbox of one alias, or sandboxes filtered by label |
-| `PATCH` | `/v1/sandboxes/{id}` | Change its image policy, network, lifecycle, environment or labels |
+| `PATCH` | `/v1/sandboxes/{id}` | Change its alias, image policy, network, resources, lifecycle, environment or labels |
 | `POST` | `/v1/sandboxes/{id}/start` | Start a session ahead of time |
 | `POST` | `/v1/sandboxes/{id}/stop` | End the session; the home stays |
 | `DELETE` | `/v1/sandboxes/{id}` | Delete the sandbox and its home |
@@ -193,9 +193,9 @@ or when the server restarts. Files in the home survive every session; processes 
 The **id** is the server's, 32 hex characters, and addresses the sandbox everywhere; an exec and a
 release are named the same way. The **alias** is the caller's: the identity the sandbox stands for in
 its own world — `user-23`, `ci-run-9913`, `telegram:123456789` — so an application finds its sandbox
-again without keeping a table of ids. It is opaque text of up to
-200 characters, with no control characters and no space at either end, and no two sandboxes share
-one. Nothing public is built from either.
+again without keeping a table of ids. It is opaque text of up to 200 characters, with no control
+characters and no space at either end, and no two sandboxes share one. Nothing public is built from
+either.
 
 ### `POST /v1/sandboxes`
 
@@ -569,9 +569,10 @@ ends.
 Recorded output, from `offset` (default 0). Output is kept on the server whatever the client does,
 so a client that lost its connection resumes from the last offset it saw. It comes in two forms.
 
-`tailBytes` instead of `offset` starts near the end: at the earliest frame after which at most that many
-bytes of the log remain, or at the last frame when even that one is larger. A failing command explains
-itself at the end, and this reads it without the rest. Read on from `nextOffset` as from any page.
+`tailBytes` instead of `offset` starts near the end: at the earliest frame after which at most that
+many bytes of the log remain, or at the last frame when even that one is larger. A failing command
+explains itself at the end, and this reads it without the rest. Read on from `nextOffset` as from any
+page.
 
 **As JSON**, the default. `waitSeconds` (up to 30) holds the request until new output or the end
 arrives; without it the page holds what is recorded now, which may be nothing. `maxBytes` bounds the
@@ -612,9 +613,9 @@ data: {"id":"5b0c3b2e9f7d4c1a8e6f0a1b2c3d4e5f","status":"finished",...}
 ```
 
 Reconnecting with `Last-Event-ID` resumes after that event, whatever `offset` or `tailBytes` the URL
-carries; on the first connection either one says where the stream starts. A stream that cannot start — no such
-exec, an id that is not the end of a frame — is refused with a problem document like any other
-request, never answered with an empty stream.
+carries; on the first connection either one says where the stream starts. A stream that cannot start
+— no such exec, an id that is not the end of a frame — is refused with a problem document like any
+other request, never answered with an empty stream.
 
 Either way:
 

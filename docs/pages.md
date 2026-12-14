@@ -114,7 +114,8 @@ one. `REGOLITH_PAGES_BIND` and `REGOLITH_PAGES_PORT` move the public listener,
 ## TLS
 
 Each listener either terminates TLS itself or speaks plain HTTP. The public one does it for visitors;
-the intake does it only when it is reached [over the internet](#over-the-internet-with-https-and-the-token).
+the intake does it only when it is reached
+[over the internet](#over-the-internet-with-https-and-the-token).
 
 ### Terminating it here
 

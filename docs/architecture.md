@@ -100,10 +100,16 @@ Starts of different sandboxes run side by side; the slot is given back when the 
 its start fails. A session leaves the pool only once its container is gone: one whose container could
 not be removed stays, marked as ending, holding its slot and leasing nothing, and the lifecycle sweep
 tries the stop again every tick. A container the server forgot would run on with nothing watching it.
-Homes made, grown or copied side by side each keep back, beside the host reserve, the space the others
-are taking at that moment, since the helper checks for room and takes it under one home's lock only. Nothing of the caller's can run before step 6. Commands only arrive through a lease on a published
+
+Nothing of the caller's can run before step 6. Commands only arrive through a lease on a published
 session, and until its policy is applied the container's address matches no policy and reaches
-nothing. If the policy cannot be applied, the container is removed and the request fails.
+nothing. If the policy cannot be applied, the container is removed and the request fails; one that
+will not go joins the pool as ending, like any other stop that failed.
+
+Homes made, grown or copied side by side each keep back, beside the host reserve, the space the
+others are taking at that moment, since the helper checks for room and takes it under one home's lock
+only. A copy counts the size of the home its snapshot was taken of, which a restore may have shrunk
+since.
 
 **The image.** A sandbox records an image policy, not an image: the server's default, a repository
 it tracks, or one pinned reference. Step 2 applies it against `ImageCatalog`, which answers with a
@@ -134,10 +140,11 @@ until the copy is done deleting that snapshot or the source sandbox is `conflict
 ended. Under the lock, the sandbox stops admitting work — anything that arrives after is `not_found` —
 and its session ends. Once the leases of that session are closed, the site, the home and the records
 go, under the lock again, and the site last. Once begun, a delete runs to its end whatever cancels its
-caller; one that fails gives the sandbox back, its home read as released if it was already destroyed.
-A second delete waits for the first. A publish still under way when its sandbox goes finds it gone
-when it comes to record the site, and takes down what it just put up. Retention deletes the same way, deciding again
-under the lock whether the sandbox is still due: a use that came in since the sweep looked keeps it.
+caller; one that fails gives the sandbox back, its home read as released if it was already destroyed,
+and its alias kept only if no create of that alias is under way. A second delete waits for the first.
+A publish still under way when its sandbox goes finds it gone when it comes to record the site, and
+takes down what it just put up. Retention deletes the same way, deciding again under the lock whether
+the sandbox is still due: a use that came in since the sweep looked keeps it.
 The record lists the snapshots; the copies themselves live in the home's disk volume, and a home
 that goes takes them with it.
 

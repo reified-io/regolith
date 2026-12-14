@@ -47,7 +47,8 @@ the hardening flags.
 
 - **One token.** Every request but health and `/llms.txt` is authenticated with a bearer token,
   compared in constant time. There is no unauthenticated mode, and the SDK never follows a redirect,
-  so the token cannot be relayed to another origin.
+  so the token cannot be relayed to another origin. The token opens every sandbox: a service that
+  gives sandboxes to its users keeps it to itself and decides which user reaches which sandbox.
 - **Arguments, never scripts.** Caller input reaches a container only as a process argument.
   Commands run as `<shell> -c <script>` with the script as one argument, and helper scripts receive
   paths and ids as positional parameters. No server-side shell ever interprets caller text.
