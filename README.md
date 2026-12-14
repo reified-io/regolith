@@ -99,24 +99,23 @@ import io.reified.regolith.protocol.ExecRequest
 import io.reified.regolith.sdk.RegolithClient
 
 suspend fun main() {
-    RegolithClient("http://127.0.0.1:8080", System.getenv("REGOLITH_TOKEN")).use { client ->
-        // the alias is your own name for whom the sandbox belongs to; it finds the sandbox again
+    val token = System.getenv("REGOLITH_TOKEN")
+
+    RegolithClient("http://127.0.0.1:8080", token).use { client ->
+        // your own name for the sandbox; the same alias finds it again
         val sandbox = client.getOrCreate("user-23")
 
-        // the home outlives its session: stop it, and the next command still finds the file
+        // the home outlives its session: after a stop, the file is still there
         sandbox.files.write("notes/today.txt", "remember the milk")
         sandbox.stop()
 
         println(sandbox.run("cat notes/today.txt").stdout) // remember the milk
 
         // a longer command: start it, then follow its output while it runs
-        val install =
-            sandbox.startExec(
-                ExecRequest(shell = "python3 -m venv ~/venv && ~/venv/bin/pip install requests"),
-            )
-
+        val install = sandbox.startExec(
+            ExecRequest("python3 -m venv ~/venv && ~/venv/bin/pip install requests"),
+        )
         install.output().collect { frame -> print(frame.text) }
-
         println(install.await().outcome)
     }
 }
