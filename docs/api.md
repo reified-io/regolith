@@ -502,7 +502,10 @@ Starts a command and answers `201` with its first page of output — the same `O
 - Without `stdin: true` the command reads empty input, so it cannot hang waiting for it.
 - `env` names may not start with `REGOLITH_`, which belong to the server.
 - An `Idempotency-Key: <1–128 characters>` header makes the start safe to retry: a repeat with the
-  same key returns the exec the first attempt started instead of running the command again.
+  same key returns the exec the first attempt started instead of running the command again. The key
+  lives as long as that exec's record, which goes once it falls out of the
+  [last 50 finished](#get-v1sandboxesidexecs-get-v1sandboxesidexecsexec) of its sandbox: a repeat
+  after that starts the command anew, so retry soon, not after many other commands have run.
 - `?waitSeconds=` (up to 30) holds the answer until the command finishes or the wait ends. Without it
   the page answers at once and usually holds no frames yet. A short command is then one request:
   `complete` is `true`, and `exec.outcome` says how it ended.
