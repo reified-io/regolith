@@ -31,6 +31,23 @@ class KeyedLocks<K : Any> {
             synchronized(held) { if (--entry.users == 0) held.remove(key) }
         }
     }
+
+    /** Runs [action] under [key]'s mutex if no one holds it now; false, without running it, if someone does. */
+    suspend fun tryWithLock(key: K, action: suspend () -> Unit): Boolean {
+        val entry = synchronized(held) { held.getOrPut(key) { Held() }.also { it.users++ } }
+
+        try {
+            if (!entry.mutex.tryLock()) return false
+            try {
+                action()
+            } finally {
+                entry.mutex.unlock()
+            }
+            return true
+        } finally {
+            synchronized(held) { if (--entry.users == 0) held.remove(key) }
+        }
+    }
 }
 
 /** Named checks behind `GET /v1/health`, and the gate that refuses work while one is failing. */

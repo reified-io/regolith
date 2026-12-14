@@ -91,6 +91,8 @@ class Sweeper(
             throw e
         } catch (e: RegolithError.NotFound) {
             // deleted meanwhile.
+        } catch (e: RegolithError.Conflict) {
+            // a snapshot of it is being copied; the next tick sees it again.
         } catch (e: Exception) {
             log.warn(e) { "Sandbox past retention could not be swept: sandbox=[${sandbox.id}]" }
         }
@@ -134,6 +136,11 @@ class NetworkGuard(
     @Volatile
     private var network: SandboxNetwork? = null
 
+    // from the moment the floor is found gone until it is installed again. a tick in between starts over
+    // rather than take a repair for its return: only an install says the floor is whole and reports it.
+    @Volatile
+    private var restoring = false
+
     suspend fun install(network: SandboxNetwork) {
         enforcer.install(network)
         this.network = network
@@ -141,24 +148,24 @@ class NetworkGuard(
     }
 
     suspend fun tick() {
-        if (latched || repaired()) return
+        if (latched || (!restoring && repaired())) return
+        restoring = true
         // nothing may run behind a floor that is not in place, and nothing may start while it is put back.
         health.report(Health.NETWORK, ok = false, detail = "The network floor is being restored; sessions are refused")
         log.error { "Network policy lost; stopping every session" }
+        // a session that would not stop: the next tick starts over rather than put the floor back under it.
         if (!stopAll()) return
         // a start already past the health check finishes first and is stopped here with the rest, before the
-        // floor goes back; none begins on a network without a floor.
-        when (sessions.withoutStarts { if (stopAll()) reinstalled() else null }) {
-            true -> return
-            // a session that would not stop: the next tick starts over rather than put the floor back under it.
-            null -> return
-            false -> Unit
+        // floor goes back; one after it finds the check failing, so none begins on a network without a floor.
+        sessions.awaitStarts()
+        if (!stopAll()) return
+        if (reinstalled()) {
+            restoring = false
+            return
         }
         latched = true
         health.report(Health.NETWORK, ok = false, detail = "The network policy could not be restored; sandboxes are stopped")
         log.error { "Network policy not restorable; sandboxes are stopped until the server is restarted" }
-        // the start that finished first may have published a session since the floor was found gone.
-        stopAll()
     }
 
     /**

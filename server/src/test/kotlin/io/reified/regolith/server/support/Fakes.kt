@@ -546,13 +546,22 @@ class FakeHomes(var freeBytes: Long = Long.MAX_VALUE) : HomeStore {
         return SNAPSHOT_BYTES
     }
 
-    override suspend fun restore(sandbox: SandboxId, snapshot: SnapshotId) {
+    override suspend fun restore(sandbox: SandboxId, snapshot: SnapshotId, sizeMb: Int) {
         check(sandbox !in open) { "The home of $sandbox is attached to a session" }
         disks[sandbox] = checkNotNull(snapshots[sandbox to snapshot]) { "No snapshot $snapshot of $sandbox" }
         restored += sandbox to snapshot
     }
 
-    override suspend fun clone(source: SandboxId, snapshot: SnapshotId, target: SandboxId) {
+    /** When set, holds every clone at its beginning until the test opens it. */
+    @Volatile
+    var cloneGate: Gate? = null
+
+    /** Every home made as a copy of a snapshot, in order. */
+    val cloned = CopyOnWriteArrayList<SandboxId>()
+
+    override suspend fun clone(source: SandboxId, snapshot: SnapshotId, target: SandboxId, sizeMb: Int) {
+        cloned += target
+        cloneGate?.pass()
         check(!disks.containsKey(target)) { "$target already has a home" }
         disks[target] = checkNotNull(snapshots[source to snapshot]) { "No snapshot $snapshot of $source" }
     }
@@ -579,8 +588,13 @@ class FakeEnforcer : NetworkEnforcer {
     @Volatile
     var installFails = false
 
+    /** When set, holds every install of the floor at its beginning until the test opens it. */
+    @Volatile
+    var installGate: Gate? = null
+
     // a floor just installed holds, until a test takes it away again.
     override suspend fun install(network: SandboxNetwork) {
+        installGate?.pass()
         check(!installFails) { "The network floor could not be installed" }
         installed += network
         holds = true

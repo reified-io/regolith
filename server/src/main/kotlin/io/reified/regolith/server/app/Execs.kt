@@ -136,6 +136,9 @@ class Execs(
     // past its own limit.
     private val pumpThreads = Dispatchers.IO.limitedParallelism(config.maxSessions * config.limits.maxExecsPerSandbox * 2)
 
+    // a write to stdin blocks for as long as the command does not read it, which may be its whole life.
+    private val stdinThreads = Dispatchers.IO.limitedParallelism(config.maxSessions * config.limits.maxExecsPerSandbox)
+
     /** Closes records a previous run left unfinished; their commands died with its sessions. */
     suspend fun recover(sandboxes: List<Sandbox>) {
         for (sandbox in sandboxes) {
@@ -254,7 +257,7 @@ class Execs(
         val file = store.outputFile(sandbox, id)
         val offset = when (from) {
             is ReadFrom.Offset -> from.offset
-            is ReadFrom.Tail -> tailOffset(sandbox, id, from.bytes)
+            is ReadFrom.Tail -> tailOffset(run, sandbox, id, from.bytes)
         }
         val (exec, limit, finished) = if (run != null) {
             if (wait > Duration.ZERO) {
@@ -273,10 +276,14 @@ class Execs(
         return OutputSlice(if (complete && run != null) run.done.await() else exec, frames, next, complete)
     }
 
-    /** Where a read starts that wants at most [bytes] of the log before its current end; see [OutputLog.tailStart]. */
-    suspend fun tailOffset(sandbox: SandboxId, id: ExecId, bytes: Long): Long {
+    /**
+     * Where a read starts that wants at most [bytes] of the log before its current end; see [OutputLog.tailStart].
+     * The end is [run]'s, the one the read goes on to use: a command that finishes in between leaves the read a
+     * limit no lower than this.
+     */
+    private suspend fun tailOffset(run: Running?, sandbox: SandboxId, id: ExecId, bytes: Long): Long {
         requireValid(bytes > 0) { "tailBytes must be positive" }
-        val end = running(sandbox, id)?.progress?.value?.end ?: get(sandbox, id).outputEnd
+        val end = run?.progress?.value?.end ?: get(sandbox, id).outputEnd
 
         return withContext(Dispatchers.IO) { OutputLog.tailStart(store.outputFile(sandbox, id), end, bytes) }
     }
@@ -288,7 +295,7 @@ class Execs(
         conflictUnless(stdin != null) { "Exec `$id` was started without stdin" }
         run.stdinLock.withLock {
             conflictUnless(run.stdinOpen) { "The stdin of exec `$id` is already closed" }
-            val written = withContext(Dispatchers.IO) {
+            val written = withContext(stdinThreads) {
                 try {
                     if (bytes.isNotEmpty()) {
                         stdin.write(bytes)
@@ -443,9 +450,10 @@ class Execs(
                 running.values.none { it !== run && it.session === session } -> StopReason.UNRESPONSIVE
             else -> return null
         }
-        endUnreachable(sandbox, session, reason)
+        // decided without the lock: work that came in since, which holds a lease of its own, keeps the session.
+        val stopped = endUnreachable(sandbox, session, reason) { reason == StopReason.CONTAINER_EXITED || it.leases.value <= 1 }
 
-        return reason
+        return if (stopped) reason else session.endReason
     }
 
     /**
@@ -531,8 +539,13 @@ class Execs(
     }
 
     /** Stops a session the server can no longer reach; only that session, so one started since is untouched. */
-    private suspend fun endUnreachable(sandbox: SandboxId, session: Sessions.Session, reason: StopReason): Boolean {
-        val stopped = sandboxes.stopSession(sandbox, session, reason)
+    private suspend fun endUnreachable(
+        sandbox: SandboxId,
+        session: Sessions.Session,
+        reason: StopReason,
+        condition: (Sessions.Session) -> Boolean = { true },
+    ): Boolean {
+        val stopped = sandboxes.stopSession(sandbox, session, reason, condition)
         if (stopped) log.warn { "Session ended, unreachable: sandbox=[$sandbox] reason=[$reason]" }
 
         return stopped

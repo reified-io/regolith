@@ -56,13 +56,17 @@ BOX=$(curl -s -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Typ
   -d '{"alias":"user-23"}' "$REGOLITH_URL/v1/sandboxes" | jq -r .id)
 
 # waitSeconds holds the answer until the command ends: a short one comes back complete, with its outcome
-curl -s -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Type: application/json' \
+PAGE=$(curl -s -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Type: application/json' \
   -d '{"shell":"python3 -c \"import platform; print(platform.system())\"","timeoutSeconds":120}' \
-  "$REGOLITH_URL/v1/sandboxes/$BOX/execs?waitSeconds=30" | jq '{complete, nextOffset, id: .exec.id, outcome: .exec.outcome}'
+  "$REGOLITH_URL/v1/sandboxes/$BOX/execs?waitSeconds=30")
+EXEC=$(jq -r .exec.id <<<"$PAGE")
 
 # not complete yet: read on from nextOffset until it is; the last page carries the finished exec
-curl -s -H "Authorization: Bearer $REGOLITH_TOKEN" \
-  "$REGOLITH_URL/v1/sandboxes/$BOX/execs/$EXEC/output?offset=$NEXT&waitSeconds=20" | jq '.exec.outcome'
+until [ "$(jq -r .complete <<<"$PAGE")" = true ]; do
+  PAGE=$(curl -s -H "Authorization: Bearer $REGOLITH_TOKEN" \
+    "$REGOLITH_URL/v1/sandboxes/$BOX/execs/$EXEC/output?offset=$(jq -r .nextOffset <<<"$PAGE")&waitSeconds=20")
+done
+jq .exec.outcome <<<"$PAGE"
 ```
 
 A build that failed after pages of output explains itself at the end: `output?tailBytes=4096` reads only

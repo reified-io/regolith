@@ -11,6 +11,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.io.path.createDirectories
+import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -165,6 +168,139 @@ class FailuresTest {
             for (exec in listOf(one, two)) {
                 assertEquals(ExecOutcome.Interrupted(StopReason.CONTAINER_EXITED), server.execs.await(id, exec.id, 10.seconds).outcome)
             }
+        }
+    }
+
+    // a repair that succeeds says nothing about the sessions stopped for the floor: only putting it back does.
+    @Test
+    fun `a floor that comes back while a session would not stop is installed again and reported healthy`() = runBlocking {
+        TestServer().use { server ->
+            val id = server.sandbox("stubborn").id
+            server.sandboxes.start(id)
+            val guard = NetworkGuard(server.runtime, server.enforcer, server.sandboxes, server.sessions, server.health)
+            server.runtime.unstoppable += id
+            server.enforcer.holds = false
+            guard.tick()
+            assertFalse(server.health.healthy)
+            val installs = server.enforcer.installed.size
+
+            server.runtime.unstoppable -= id
+            server.enforcer.holds = true
+            guard.tick()
+
+            assertNull(server.sessions.get(id))
+            assertEquals(installs + 1, server.enforcer.installed.size, "the floor was taken as whole without being installed")
+            assertTrue(server.health.healthy, "sessions stayed refused after the floor came back")
+        }
+    }
+
+    @Test
+    fun `a container that would not go after its policy failed stays known and holds its slot`() = runBlocking<Unit> {
+        TestServer(mapOf("REGOLITH_MAX_SESSIONS" to "1")).use { server ->
+            val id = server.sandbox("refused").id
+            server.enforcer.applyFails = true
+            server.runtime.unstoppable += id
+
+            assertFailsWith<RegolithError.Unavailable> { server.sandboxes.start(id) }
+
+            assertEquals(StopReason.POLICY_FAILED, server.sessions.get(id)?.endReason, "the container was forgotten")
+            val other = server.sandbox("other").id
+            assertFailsWith<RegolithError.CapacityExhausted> { server.sandboxes.start(other) }
+
+            server.enforcer.applyFails = false
+            server.runtime.unstoppable -= id
+            server.sweeper.tick()
+
+            assertNull(server.sessions.get(id))
+            assertTrue(id !in server.runtime.sessions)
+            server.sandboxes.start(other)
+        }
+    }
+
+    // a create holds the alias's lock while it copies a home, and must not find the alias claimed back under it.
+    @Test
+    fun `an alias whose new holder is still being created when a delete fails goes to that one alone`() = runBlocking {
+        TestServer().use { server ->
+            val origin = server.sandbox("origin").id
+            val snapshot = server.sandboxes.snapshot(origin, null)
+            val first = server.sandbox("contested").id
+            server.homes.stuck += first
+            val destroy = Gate().also { server.homes.destroyGate = it }
+            val delete = async(Dispatchers.Default) { runCatching { server.sandboxes.delete(first) } }
+            destroy.reached.await()
+            val clone = Gate().also { server.homes.cloneGate = it }
+            val create = async(Dispatchers.Default) { server.sandbox("contested", SandboxRequest(from = SnapshotRef(origin, snapshot.id))) }
+            clone.reached.await()
+
+            server.homes.destroyGate = null
+            destroy.open()
+            assertTrue(delete.await().isFailure)
+            server.homes.cloneGate = null
+            clone.open()
+            val second = create.await().id
+
+            assertEquals(second, server.sandboxes.byAlias(Alias.parse("contested"))?.id)
+            assertNull(server.sandboxes.require(first).alias, "two records claim one alias")
+        }
+    }
+
+    @Test
+    fun `a copy of a snapshot keeps its source usable and the snapshot in place`() = runBlocking {
+        TestServer().use { server ->
+            val origin = server.sandbox("origin").id
+            val snapshot = server.sandboxes.snapshot(origin, null)
+            server.sandboxes.start(origin)
+            val gate = Gate().also { server.homes.cloneGate = it }
+            val create = async(Dispatchers.Default) { server.sandbox("copy", SandboxRequest(from = SnapshotRef(origin, snapshot.id))) }
+            gate.reached.await()
+
+            val stopped = withTimeoutOrNull(5.seconds) { server.sandboxes.stop(origin) }
+            assertTrue(stopped != null, "the source could not be stopped while it was copied from")
+            assertFailsWith<RegolithError.Conflict> { server.sandboxes.deleteSnapshot(origin, snapshot.id) }
+            assertFailsWith<RegolithError.Conflict> { server.sandboxes.delete(origin) }
+            server.homes.cloneGate = null
+            gate.open()
+            create.await()
+
+            server.sandboxes.deleteSnapshot(origin, snapshot.id)
+            server.sandboxes.delete(origin)
+        }
+    }
+
+    // a home with no record keeps the server from starting again.
+    @Test
+    fun `a copied home whose record cannot be written does not stay behind`() = runBlocking {
+        TestServer().use { server ->
+            val origin = server.sandbox("origin").id
+            val snapshot = server.sandboxes.snapshot(origin, null)
+            val gate = Gate().also { server.homes.cloneGate = it }
+            val create = async(Dispatchers.Default) { runCatching { server.sandbox("copy", SandboxRequest(from = SnapshotRef(origin, snapshot.id))) } }
+            gate.reached.await()
+            val target = server.homes.cloned.last()
+            // a file where the record's directory goes, so the record cannot be written.
+            server.stateDir.resolve("sandboxes").createDirectories().resolve(target.value).writeText("in the way")
+            server.homes.cloneGate = null
+            gate.open()
+
+            assertTrue(create.await().isFailure)
+            assertTrue(target !in server.homes.list(), "the copied home was left without a record")
+            assertNull(server.sandboxes.byAlias(Alias.parse("copy")))
+        }
+    }
+
+    @Test
+    fun `a shutdown stops every session it can, past one that would not stop`() = runBlocking {
+        TestServer().use { server ->
+            val stubborn = server.sandbox("stubborn").id
+            val plain = server.sandbox("plain").id
+            server.sandboxes.start(stubborn)
+            server.sandboxes.start(plain)
+            server.runtime.unstoppable += stubborn
+
+            server.sandboxes.stopAll(StopReason.SERVER_RESTARTED)
+
+            assertNull(server.sessions.get(plain))
+            server.runtime.unstoppable -= stubborn
         }
     }
 

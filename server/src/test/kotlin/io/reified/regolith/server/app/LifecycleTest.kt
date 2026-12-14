@@ -2,16 +2,17 @@ package io.reified.regolith.server.app
 
 import io.reified.regolith.server.domain.ExecCommand
 import io.reified.regolith.server.domain.ExecOutcome
+import io.reified.regolith.server.domain.RegolithError
 import io.reified.regolith.server.domain.StopReason
 import io.reified.regolith.server.domain.SandboxId
+import io.reified.regolith.server.support.Gate
 import io.reified.regolith.server.support.TestServer
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -389,17 +390,18 @@ class LifecycleTest {
     fun `no session starts while the floor is being put back`() = runBlocking {
         TestServer().use { server ->
             val name = server.sandbox("held").id
-            val holding = CompletableDeferred<Unit>()
-            val release = CompletableDeferred<Unit>()
-            val holder = launch { server.sessions.withoutStarts { holding.complete(Unit); release.await() } }
-            holding.await()
+            val guard = NetworkGuard(server.runtime, server.enforcer, server.sandboxes, server.sessions, server.health)
+            val gate = Gate().also { server.enforcer.installGate = it }
+            server.enforcer.holds = false
+            val tick = async(Dispatchers.Default) { guard.tick() }
+            gate.reached.await()
 
-            val start = async { server.sandboxes.start(name) }
-            assertNull(withTimeoutOrNull(200.milliseconds) { start.await() }, "the start waits for the floor")
+            assertFailsWith<RegolithError.Unavailable> { server.sandboxes.start(name) }
             assertNull(server.sessions.get(name))
-            release.complete(Unit)
-            holder.join()
-            start.await()
+            server.enforcer.installGate = null
+            gate.open()
+            tick.await()
+            server.sandboxes.start(name)
 
             assertTrue(server.sessions.get(name) != null, "and goes on once the floor is back")
         }

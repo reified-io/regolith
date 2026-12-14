@@ -28,6 +28,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.time.Duration
@@ -102,6 +103,12 @@ class Sandboxes(
 
         /** The last use written to disk; uses in between are kept in memory only. */
         var persistedUse: Instant = record.lastUsedAt
+
+        /**
+         * Snapshots being copied into another sandbox's home, once each per copy. Added under the lock; while
+         * one is here, neither it nor the home it lives beside may go.
+         */
+        val copying = CopyOnWriteArrayList<SnapshotId>()
     }
 
     /** What work on one sandbox can do while it holds the sandbox's lock. */
@@ -189,22 +196,42 @@ class Sandboxes(
             lastUsedAt = now,
         )
         request.from?.let { from -> cloneHome(from, sandbox.id) }
-        store.save(sandbox)
+        try {
+            store.save(sandbox)
+        } catch (e: Exception) {
+            // a home with no record is an orphan, which keeps the server from starting again; a record that
+            // was written before the failure goes with it.
+            if (request.from != null) {
+                withContext(NonCancellable) {
+                    runCatching { store.delete(sandbox.id) }
+                    runCatching { homes.destroy(sandbox.id) }
+                }
+            }
+            throw e
+        }
         remember(Entry(sandbox))
         log.info { "Sandbox created: sandbox=[${sandbox.id}] alias=[$alias] from=[${request.from?.let { "${it.sandbox}/${it.snapshot}" }}]" }
 
         return sandbox
     }
 
-    /** The home of a sandbox not yet recorded, made a copy of [from]; nothing of it stays behind if that fails. */
-    private suspend fun cloneHome(from: SnapshotRef, target: SandboxId) = locked(from.sandbox) { entry ->
-        snapshotOf(entry.record, from.snapshot)
+    /**
+     * The home of a sandbox not yet recorded, made a copy of [from]; nothing of it stays behind if that fails.
+     * The source's lock is held only to pin the snapshot, not for the copy, which takes as long as the
+     * snapshot is large: meanwhile the source's session can still be stopped by whoever must stop it.
+     */
+    private suspend fun cloneHome(from: SnapshotRef, target: SandboxId) {
+        val (entry, snapshot) = locked(from.sandbox) { entry ->
+            entry to snapshotOf(entry.record, from.snapshot).also { entry.copying += it.id }
+        }
 
         try {
-            homes.clone(from.sandbox, from.snapshot, target)
+            homes.clone(from.sandbox, from.snapshot, target, snapshot.homeMb)
         } catch (e: Exception) {
             withContext(NonCancellable) { runCatching { homes.destroy(target) } }
             throw e
+        } finally {
+            entry.copying.remove(from.snapshot)
         }
     }
 
@@ -334,9 +361,17 @@ class Sandboxes(
     suspend fun stopIfIdle(id: SandboxId, expected: Sessions.Session, reason: StopReason): Boolean =
         stopSession(id, expected, reason) { !it.busy }
 
-    /** Stops every session, for the server's shutdown. */
+    /** Stops every session, for the server's shutdown; one that would not stop does not keep the rest running. */
     suspend fun stopAll(reason: StopReason) {
-        for ((id, session) in sessions.snapshot()) stopSession(id, session, reason)
+        for ((id, session) in sessions.snapshot()) {
+            try {
+                stopSession(id, session, reason)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log.error(e) { "Session would not stop: sandbox=[$id]" }
+            }
+        }
     }
 
     suspend fun delete(id: SandboxId) {
@@ -369,6 +404,7 @@ class Sandboxes(
         val (retiring, ended, ours) = entry.lock.withLock {
             entry.retiring?.let { return@withLock Triple(it, null, false) }
             if (!due(entry.record)) return
+            if (entry.copying.isNotEmpty()) throw RegolithError.Conflict(COPYING)
             val session = sessions.stop(id, StopReason.SANDBOX_DELETED)
             entry.deleting = true
             Triple(CompletableDeferred<Unit>().also { entry.retiring = it }, session, true)
@@ -412,13 +448,22 @@ class Sandboxes(
 
     /**
      * A delete that failed gives the sandbox back. A home already destroyed reads as released, so the next
-     * use starts an empty one; an alias another sandbox took meanwhile stays with that one.
+     * use starts an empty one; an alias another sandbox took meanwhile, or is taking, stays with that one.
      */
     private suspend fun revive(entry: Entry, homeGone: Boolean) {
         val id = entry.record.id
         var record = entry.record
         if (homeGone) record = record.copy(homeReleasedAt = clock.now(), snapshots = emptyList())
-        record.alias?.let { alias -> if (aliases.putIfAbsent(alias, id).let { it != null && it != id }) record = record.copy(alias = null) }
+        record.alias?.let { alias ->
+            // a create under way may be filing another sandbox under the alias, so it is claimed only while no
+            // one holds its lock. that lock comes before a sandbox's, so under this one it is tried, never waited for.
+            var kept = false
+            aliasLocks.tryWithLock(alias) { kept = aliases.putIfAbsent(alias, id).let { it == null || it == id } }
+            if (!kept) {
+                aliases.remove(alias, id)
+                record = record.copy(alias = null)
+            }
+        }
         if (record != entry.record) runCatching { save(entry, record) }.onFailure { log.warn(it) { "Reviving a sandbox whose delete failed: sandbox=[$id]" } }
         entry.deleting = false
         entry.retiring = null
@@ -444,6 +489,8 @@ class Sandboxes(
         entry.lock.withLock {
             val sandbox = entry.record
             val kept = sandbox.site != null && sandbox.homeReleasedAt == null
+            // a home a snapshot is being copied out of goes at the next sweep, once the copy is done.
+            if (entry.copying.isNotEmpty()) return@withLock
             if (entry.deleting || !kept || !due(sandbox)) return@withLock
             homes.destroy(id)
             // the snapshots lived beside the home and went with it.
@@ -481,15 +528,16 @@ class Sandboxes(
      * takes the size it had then, and grows back to the sandbox's own at the next session.
      */
     suspend fun restore(id: SandboxId, snapshot: SnapshotId): Sandbox = locked(id) { entry ->
-        snapshotOf(entry.record, snapshot)
+        val restored = snapshotOf(entry.record, snapshot)
         sessions.stop(id, StopReason.STOPPED)
-        homes.restore(id, snapshot)
+        homes.restore(id, snapshot, restored.homeMb)
         log.info { "Home restored from a snapshot: sandbox=[$id] snapshot=[$snapshot]" }
         save(entry, entry.record.copy(lastUsedAt = clock.now()))
     }
 
     suspend fun deleteSnapshot(id: SandboxId, snapshot: SnapshotId) = locked(id) { entry ->
         snapshotOf(entry.record, snapshot)
+        if (snapshot in entry.copying) throw RegolithError.Conflict(COPYING)
         homes.deleteSnapshot(id, snapshot)
         save(entry, entry.record.copy(snapshots = entry.record.snapshots.filterNot { it.id == snapshot }))
         log.info { "Snapshot deleted: sandbox=[$id] snapshot=[$snapshot]" }
@@ -633,5 +681,7 @@ class Sandboxes(
 
         // how long a delete gives the commands of the session it ended to record how they ended.
         private val SETTLE = 30.seconds
+
+        private const val COPYING = "A snapshot of this sandbox is being copied into a new sandbox; try again once it is"
     }
 }

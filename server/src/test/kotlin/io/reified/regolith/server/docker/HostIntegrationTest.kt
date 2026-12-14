@@ -248,7 +248,7 @@ class HostIntegrationTest {
                 assertTrue(bytes in 1 until 256L * 1024 * 1024, "a snapshot of a nearly empty 512 MB home takes $bytes bytes")
                 sessions.withLease(grown) { sh("rm /home/sandbox/kept.txt; echo later > /home/sandbox/later.txt") }
                 assertTrue(runCatching { homes.snapshot(name, SnapshotId.random()) }.isFailure, "a home in use is never copied")
-                sessions.stopped(name, StopReason.STOPPED) { homes.restore(name, snapshot) }
+                sessions.stopped(name, StopReason.STOPPED) { homes.restore(name, snapshot, 512) }
                 sessions.withLease(grown) {
                     assertEquals("kept", sh("cat /home/sandbox/kept.txt"), "the restored home has what it had")
                     assertTrue(sh("ls /home/sandbox").lines().none { it == "later.txt" }, "and nothing written since")
@@ -259,7 +259,7 @@ class HostIntegrationTest {
 
                 // another sandbox's home made from it, larger than the home it came from.
                 sessions.stop(name, StopReason.STOPPED)
-                homes.clone(name, snapshot, twin)
+                homes.clone(name, snapshot, twin, 512)
                 val copy = sandbox.copy(id = twin, resources = sandbox.resources.copy(homeMb = 768))
                 sessions.withLease(copy) {
                     assertEquals("kept", sh("cat /home/sandbox/kept.txt", twin), "the clone has the snapshot's files")
@@ -268,7 +268,7 @@ class HostIntegrationTest {
                 }
                 sessions.stop(twin, StopReason.STOPPED)
                 homes.deleteSnapshot(name, snapshot)
-                assertTrue(runCatching { homes.restore(name, snapshot) }.isFailure, "a deleted snapshot is gone")
+                assertTrue(runCatching { homes.restore(name, snapshot, 512) }.isFailure, "a deleted snapshot is gone")
             } finally {
                 withContext(NonCancellable) {
                     // the one rule the test writes outside its own chains; gone already unless it failed midway.

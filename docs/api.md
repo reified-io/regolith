@@ -315,7 +315,7 @@ keeps such a thing in its home should be ready to build it again.
 | `session_expired` | The session reached `maxSessionSeconds` |
 | `capacity` | Reclaimed while idle, to start another sandbox's session |
 | `cpu_limit` | Processes left behind by earlier commands burned more than `unattendedCpuSeconds` of CPU while no command ran |
-| `policy_failed` | The network floor was lost under the session and had to be installed again |
+| `policy_failed` | Its network policy could not be kept: the floor was lost under the session and had to be installed again, or a changed policy could not be put on it |
 | `container_exited` | Its container exited on its own: a command ended the idle process that keeps a session alive, such as with `pkill sleep` or `kill -9 -1` |
 | `unresponsive` | Nothing more could be started in it, typically because processes left behind filled its process limit |
 
@@ -476,6 +476,9 @@ one the snapshot was taken of: without `resources.homeMb` it takes the larger of
 default, and a smaller `homeMb` is `invalid_request`. It is the new sandbox's own from then on —
 nothing done in it reaches the snapshot or the sandbox it came from, and either can be deleted
 without the other.
+
+The sandbox the snapshot belongs to stays usable while the copy is made, and its session keeps
+running. Only deleting it, or that snapshot, waits: either is `conflict` until the copy is done.
 
 ## Execs
 
@@ -685,8 +688,9 @@ a file the sandbox user cannot open, before the response starts. The home itself
 deleted — delete the sandbox for that.
 
 An archive is unpacked by `tar` inside the session as the sandbox user, so it lands only where a
-command could write; members that climb out with `..` are skipped. An archive that fails part of the
-way leaves what it had unpacked by then.
+command could write. Members that climb out with `..` are not unpacked, and an archive that has any is
+`invalid_request` once the rest of it is. An archive that fails part of the way leaves what it had
+unpacked by then.
 
 `freeBytes` in the home's usage is what the sandbox can still write, so a command that needs room can
 check first and delete files to make it.

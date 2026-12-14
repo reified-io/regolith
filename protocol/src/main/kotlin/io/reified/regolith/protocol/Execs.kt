@@ -85,7 +85,7 @@ public object Reasons {
     /** Processes left behind burned more CPU than allowed while no command ran. */
     public const val CPU_LIMIT: String = "cpu_limit"
 
-    /** The network floor could not be restored. */
+    /** The session's network policy could not be kept: the floor was lost, or a changed policy could not be applied. */
     public const val POLICY_FAILED: String = "policy_failed"
 
     /** The session's container exited on its own: a process inside ended its idle entrypoint. */

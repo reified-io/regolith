@@ -80,17 +80,18 @@ class HomeDisks(
         return checkNotNull(bytes.toLongOrNull()) { "The home disk helper returned `$bytes` instead of a size" }
     }
 
-    override suspend fun restore(sandbox: SandboxId, snapshot: SnapshotId) {
+    // a copy is as large as the home the snapshot was taken of, not the home there is now: a restore shrinks it.
+    override suspend fun restore(sandbox: SandboxId, snapshot: SnapshotId, sizeMb: Int) {
         val disk = diskVolume(sandbox)
         requireOwned(disk, ROLE_DISK)
-        allocating(sizeMb(sandbox)?.toLong() ?: 0) { reserve -> helper(disk, "restore", snapshot.value, reserve.toString(), timeout = COPY_TIMEOUT) }
+        allocating(sizeMb.toLong()) { reserve -> helper(disk, "restore", snapshot.value, reserve.toString(), timeout = COPY_TIMEOUT) }
     }
 
-    override suspend fun clone(source: SandboxId, snapshot: SnapshotId, target: SandboxId) {
+    override suspend fun clone(source: SandboxId, snapshot: SnapshotId, target: SandboxId, sizeMb: Int) {
         val from = diskVolume(source)
         requireOwned(from, ROLE_DISK)
         createDisk(target)
-        allocating(sizeMb(source)?.toLong() ?: 0) { reserve ->
+        allocating(sizeMb.toLong()) { reserve ->
             helper(diskVolume(target), "clone", snapshot.value, reserve.toString(), source = from, timeout = COPY_TIMEOUT)
         }
     }

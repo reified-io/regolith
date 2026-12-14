@@ -51,7 +51,7 @@ file. Bodies are JSON; unknown request fields are rejected. Errors are RFC 9457 
 - `GET /v1/sandboxes/{id}/snapshots` - `{"snapshots":[...]}`, oldest first.
 - `POST /v1/sandboxes/{id}/snapshots/{snapshot}/restore` - puts the snapshot back in place of the home, losing everything written since; the snapshot stays.
 - `DELETE /v1/sandboxes/{id}/snapshots/{snapshot}`
-- `POST /v1/sandboxes` with `"from":{"sandbox":"<id>","snapshot":"<id>"}` - a new sandbox whose home starts as a copy of that snapshot; everything else comes from the request.
+- `POST /v1/sandboxes` with `"from":{"sandbox":"<id>","snapshot":"<id>"}` - a new sandbox whose home starts as a copy of that snapshot; everything else comes from the request. While it copies, deleting that snapshot or its sandbox is `conflict`.
 
 ## Commands
 

@@ -206,8 +206,13 @@ class Sessions(
         return session
     }
 
-    /** Runs [block] while no session can start, for putting the network floor back under the pool. */
-    suspend fun <T> withoutStarts(block: suspend () -> T): T {
+    /**
+     * Waits for every start under way to end, for putting the network floor back under the pool. Called
+     * once the network check fails: a start reads it only while it holds a permit, so one that comes
+     * after this refuses. The permits are given back at once, never held while their owner waits for a
+     * sandbox's lock, which a start blocked on a permit may be holding.
+     */
+    suspend fun awaitStarts() {
         var held = 0
 
         try {
@@ -215,7 +220,6 @@ class Sessions(
                 starts.acquire()
                 held++
             }
-            return block()
         } finally {
             repeat(held) { starts.release() }
         }
@@ -231,7 +235,8 @@ class Sessions(
         try {
             launch(sandbox, image)
         } catch (e: Exception) {
-            withContext(NonCancellable) { giveBack() }
+            // a container that would not go stays in the pool as ending, and keeps the slot.
+            if (live[sandbox.id] == null) withContext(NonCancellable) { giveBack() }
             throw e
         }
     }
@@ -245,7 +250,7 @@ class Sessions(
             throw e
         }
 
-        confine(sandbox, handle)
+        confine(sandbox, handle, image)
         val now = clock.now()
         val session = Session(handle, now, now + sandbox.lifecycle.maxSession, image)
         live[sandbox.id] = session
@@ -255,17 +260,17 @@ class Sessions(
     }
 
     /** Applies the sandbox's policy to a container not yet published, or removes the container. */
-    private suspend fun confine(sandbox: Sandbox, handle: SessionHandle) {
+    private suspend fun confine(sandbox: Sandbox, handle: SessionHandle, image: String) {
         try {
             handle.address?.let { address ->
                 val policy = checkNotNull(sandbox.network as? NetworkPolicy.Attached) { "A detached sandbox was given an address" }
                 network.apply(sandbox.id, address, policy)
             }
         } catch (e: CancellationException) {
-            discard(sandbox.id)
+            discard(sandbox.id, handle, image)
             throw e
         } catch (e: Exception) {
-            discard(sandbox.id)
+            discard(sandbox.id, handle, image)
             log.error(e) { "Network policy could not be applied: sandbox=[${sandbox.id}]" }
             throw RegolithError.Unavailable("The sandbox network policy could not be applied")
         }
@@ -284,10 +289,30 @@ class Sessions(
         slots.withLock { taken-- }
     }
 
-    /** Removes a container that was started but never published as a session. */
-    private suspend fun discard(sandbox: SandboxId) = withContext(NonCancellable) {
-        runtime.stopSession(sandbox)
-        homes.close(sandbox)
+    /**
+     * Removes a container that was started but never published as a session. One that would not go joins
+     * the pool as ending, holding its slot, and nothing runs in it: the sweep removes it later, as it does a
+     * session whose stop failed, rather than leave a container no one knows of.
+     */
+    private suspend fun discard(sandbox: SandboxId, handle: SessionHandle, image: String) = withContext(NonCancellable) {
+        try {
+            runtime.stopSession(sandbox)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error(e) { "Container of a session never published would not go; kept as ending: sandbox=[$sandbox]" }
+            val now = clock.now()
+            live[sandbox] = Session(handle, now, now, image).also { it.endReason = StopReason.POLICY_FAILED }
+            ends[sandbox] = SessionEnd(StopReason.POLICY_FAILED, now)
+            return@withContext
+        }
+        try {
+            homes.close(sandbox)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn(e) { "Home not closed after its session: sandbox=[$sandbox]" }
+        }
     }
 
     private companion object {

@@ -124,10 +124,11 @@ the policy is replaced in place. The record is the policy asked for: when the ru
 be given it, the session is stopped with `policy_failed` rather than left on the one it had, and the
 next session starts under the new one or does not start.
 
-**Snapshots.** A snapshot, a restore and a new sandbox's home made from a snapshot all work on a
-home that nothing has open. The sandbox's session is ended and its lock held until the copy is done,
-so a command sent meanwhile waits rather than attaching the home under the copy; the source sandbox's
-lock keeps the snapshot a new sandbox is made from from being deleted under it.
+**Snapshots.** A snapshot and a restore work on a home that nothing has open. The sandbox's session
+is ended and its lock held until the copy is done, so a command sent meanwhile waits rather than
+attaching the home under the copy. A new sandbox's home made from a snapshot copies the snapshot, not
+the home, so the source sandbox keeps its session: its lock is held only to pin the snapshot, and
+until the copy is done deleting that snapshot or the source sandbox is `conflict`.
 
 **Deleting.** A delete takes two steps, so the commands of the session it ends can record how they
 ended. Under the lock, the sandbox stops admitting work — anything that arrives after is `not_found` —
@@ -268,9 +269,12 @@ the images each sandbox in turn would wait for a download.
 A floor the network guard cannot repair in place stops every session, which would otherwise run
 unconfined, and is then installed and proven again the way it was at startup: the sandbox network
 itself may be gone — `docker network prune` takes it as unused between sessions, and the bridge the
-floor hangs off with it — and the runtime makes it again. New sessions are refused meanwhile, and one
-already under way waits until the floor is back. Only a floor that cannot be re-established either
-latches the `network` health check to failing; the latch does not clear on its own.
+floor hangs off with it — and the runtime makes it again. New sessions are refused meanwhile; one
+already under way finishes first and is stopped with the rest before the floor goes back. A session
+that will not stop is never left under a floor put back around it: the next pass starts over, and the
+check reports healthy again only once the floor is installed. Only a floor that cannot be
+re-established either latches the `network` health check to failing; the latch does not clear on its
+own.
 
 On shutdown the API stops accepting requests, running execs are marked `server_restarted`, and every
 session is stopped.

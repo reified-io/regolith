@@ -239,11 +239,14 @@ interface HomeStore {
      */
     suspend fun snapshot(sandbox: SandboxId, snapshot: SnapshotId): Long
 
-    /** Replaces the sandbox's home, which no session has open, with a copy of [snapshot]. */
-    suspend fun restore(sandbox: SandboxId, snapshot: SnapshotId)
+    /**
+     * Replaces the sandbox's home, which no session has open, with a copy of [snapshot], which was taken of
+     * a home of [sizeMb]: the size the copy takes on the host.
+     */
+    suspend fun restore(sandbox: SandboxId, snapshot: SnapshotId, sizeMb: Int)
 
-    /** Makes [target]'s home, which does not exist yet, a copy of [source]'s [snapshot]. */
-    suspend fun clone(source: SandboxId, snapshot: SnapshotId, target: SandboxId)
+    /** Makes [target]'s home, which does not exist yet, a copy of [source]'s [snapshot] of a home of [sizeMb]. */
+    suspend fun clone(source: SandboxId, snapshot: SnapshotId, target: SandboxId, sizeMb: Int)
 
     suspend fun deleteSnapshot(sandbox: SandboxId, snapshot: SnapshotId)
 }

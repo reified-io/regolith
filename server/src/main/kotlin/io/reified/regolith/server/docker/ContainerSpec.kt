@@ -151,12 +151,14 @@ class ContainerSpec(
     fun archiveOut(sandbox: SandboxId, path: String): List<String> = helperArgs(sandbox, listOf("tar", "-C", path, "-cf", "-", "."))
 
     /**
-     * A tar archive from stdin, unpacked into a directory made first if it is missing. GNU tar refuses
-     * members that climb out with `..`, and the sandbox user can write nowhere a command could not.
+     * A tar archive from stdin, unpacked into a directory made first if it is missing. GNU tar skips
+     * members that climb out with `..`, and fails at the end for them, and the sandbox user can write
+     * nowhere a command could not. Tar stops reading at the archive's end marker, so what a client sent
+     * after it is read to the end: a writer that leaves a body unread has failed to take it.
      */
     fun archiveIn(sandbox: SandboxId, path: String): List<String> = listOf(
         "exec", "--interactive", "--user", "${SandboxLayout.UID}:${SandboxLayout.UID}", "--env", HELPER_PATH, container(sandbox),
-        "/bin/sh", "-c", """mkdir -p -- "${'$'}1" && exec tar -C "${'$'}1" -xf - --no-same-owner""", "regolith-unpack", path,
+        "/bin/sh", "-c", """mkdir -p -- "${'$'}1" && tar -C "${'$'}1" -xf - --no-same-owner && exec cat > /dev/null""", "regolith-unpack", path,
     )
 
     /** The home's filesystem: block size, blocks, free blocks, and blocks free to the sandbox user. */

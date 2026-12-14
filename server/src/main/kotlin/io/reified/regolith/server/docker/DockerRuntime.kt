@@ -80,9 +80,10 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
         val container = spec.container(sandbox.id)
         // a container can survive a crash between its start and its registration; it is never reused.
         docker.run(listOf("rm", "--force", container))
-        docker.run(spec.run(sandbox, home, image), timeout = START_TIMEOUT).requireOk("Starting session ${sandbox.id}")
 
         return try {
+            // inside the cleanup: a client killed at its timeout may leave the container the daemon made for it.
+            docker.run(spec.run(sandbox, home, image), timeout = START_TIMEOUT).requireOk("Starting session ${sandbox.id}")
             // a container started in docker's `none` mode can never be connected afterward, so a `none`
             // session starts on the network and is detached before anything runs in it; until then its
             // address has no policy and reaches nothing.
@@ -393,7 +394,9 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
             // the root of a sandbox is read-only, and the shell's word for a parent it cannot make a file in.
             "Read-only file system" in reason || "Directory nonexistent" in reason ->
                 RegolithError.Invalid("`$path` cannot be written: only the home and /tmp take files")
-            "Not a directory" in reason || "Is a directory" in reason -> RegolithError.Invalid(reason.lineSequence().first())
+            // mkdir's words for a directory to unpack into that is a file.
+            "Not a directory" in reason || "Is a directory" in reason || "File exists" in reason ->
+                RegolithError.Invalid(reason.lineSequence().first())
             "Directory not empty" in reason -> RegolithError.Conflict("`$path` is not empty; delete it recursively")
             // gnu tar's words for a tree written under it: the snapshot is not one moment, so it is refused.
             "changed as we read it" in reason || "removed before we read it" in reason ->
@@ -404,6 +407,9 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
             "cannot overwrite directory" in reason -> RegolithError.Invalid("`$path` is a directory")
             "No space left on device" in reason || "Disk quota exceeded" in reason ->
                 RegolithError.InsufficientStorage("The disk that holds `$path` is full; delete files to make room")
+            // gnu tar unpacks the rest of the archive and only then fails for the members it skipped.
+            "Member name contains '..'" in reason ->
+                RegolithError.Invalid("Members that climb out with `..` were not unpacked; the rest of the archive was")
             else -> IllegalStateException("File operation on $path failed (exit ${result.exitCode}): $reason")
         }
     }

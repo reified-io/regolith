@@ -60,7 +60,8 @@ class FileStateStore private constructor(private val root: Path, private val loc
 
     override suspend fun delete(sandbox: SandboxId) = io {
         val dir = sandboxDir(sandbox)
-        if (dir.exists()) dir.toFile().deleteRecursively()
+        // a record left behind would bring the sandbox back at the next start, without the home it had.
+        if (dir.exists()) check(dir.toFile().deleteRecursively()) { "The records of $sandbox could not all be deleted" }
         Unit
     }
 
