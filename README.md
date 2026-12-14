@@ -112,9 +112,7 @@ suspend fun main() {
         println(sandbox.run("cat notes/today.txt").stdout) // remember the milk
 
         // a longer command: start it, then follow its output while it runs
-        val install = sandbox.startExec(
-            ExecRequest("python3 -m venv ~/venv && ~/venv/bin/pip install requests"),
-        )
+        val install = sandbox.startExec(ExecRequest(shell = "npm install -g typescript"))
         install.output().collect { frame -> print(frame.text) }
         println(install.await().outcome)
     }
