@@ -23,6 +23,8 @@ internal object ClientHello {
     fun read(input: InputStream): Opening? {
         val raw = ByteArrayOutputStream()
         val handshake = ByteArrayOutputStream()
+        // the hello's own length, once its first four bytes are in; copied out once, not after every record.
+        var end = -1
 
         while (true) {
             val header = input.readNBytes(5)
@@ -35,12 +37,15 @@ internal object ClientHello {
             raw.write(body)
             handshake.write(body)
             // a hello may span records; it is whole once its own length has arrived.
-            val message = handshake.toByteArray()
-            if (message.size < 4) continue
-            if (message[0].toInt() != CLIENT_HELLO) return null
-            val end = 4 + u24(message, 1)
-            if (end > MAX_BYTES) return null
-            if (message.size >= end) return Opening(raw.toByteArray(), serverName(message, 4, end)?.let(Names::hostName))
+            if (end < 0 && handshake.size() >= 4) {
+                val start = handshake.toByteArray()
+                if (start[0].toInt() != CLIENT_HELLO) return null
+                end = 4 + u24(start, 1)
+                if (end > MAX_BYTES) return null
+            }
+            if (end >= 0 && handshake.size() >= end) {
+                return Opening(raw.toByteArray(), serverName(handshake.toByteArray(), 4, end)?.let(Names::hostName))
+            }
         }
     }
 
@@ -95,21 +100,22 @@ internal object ClientHello {
 /** The head of a plain HTTP request, which names its host in the `Host` header. */
 internal object HttpHead {
     const val MAX_BYTES = 32 * 1024
+    private const val READ_CHUNK = 4096
 
     private val end = "\r\n\r\n".toByteArray()
 
     /** Reads up to the end of the request head; null when the stream ends or the head runs past [MAX_BYTES]. */
     fun read(input: InputStream): Opening? {
-        val head = ByteArrayOutputStream()
-        val buffer = ByteArray(4096)
+        val head = ByteArray(MAX_BYTES)
+        var size = 0
 
-        while (head.size() < MAX_BYTES) {
-            val count = input.read(buffer, 0, minOf(buffer.size, MAX_BYTES - head.size()))
+        while (size < MAX_BYTES) {
+            val count = input.read(head, size, minOf(READ_CHUNK, MAX_BYTES - size))
             if (count < 0) return null
-            head.write(buffer, 0, count)
-            val bytes = head.toByteArray()
-            val at = indexOf(bytes, end)
-            if (at >= 0) return Opening(bytes, host(String(bytes, 0, at, Charsets.ISO_8859_1)))
+            // only where the end could have arrived: what came before was searched already.
+            val at = indexOf(head, end, from = maxOf(0, size - end.size + 1), until = size + count)
+            size += count
+            if (at >= 0) return Opening(head.copyOf(size), host(String(head, 0, at, Charsets.ISO_8859_1)))
         }
 
         return null
@@ -142,8 +148,8 @@ internal object HttpHead {
         return Names.hostName(authority.substringBefore(':'))
     }
 
-    private fun indexOf(bytes: ByteArray, pattern: ByteArray): Int {
-        for (i in 0..bytes.size - pattern.size) {
+    private fun indexOf(bytes: ByteArray, pattern: ByteArray, from: Int, until: Int): Int {
+        for (i in from..until - pattern.size) {
             if (pattern.indices.all { bytes[i + it] == pattern[it] }) return i
         }
 

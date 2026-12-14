@@ -214,6 +214,12 @@ What it does not stop, and does not claim to:
 - **Credentials.** A token a sandbox uses is a token it holds; there is no brokering that would let
   it use one it never sees.
 
+The proxy serves every sandbox that names domains, so none of them may take it over: a source holds
+at most 64 connections and the proxy 1,024 in all, the opening of a connection has ten seconds in all
+to arrive however slowly it trickles, and a proxy out of memory exits rather than limp on, to be
+started again by the server. Any of these limits only ever refuses: a connection it turns away
+reaches nothing.
+
 ## Homes
 
 Each sandbox's home is a preallocated ext4 image of its own size (`HomeDisks`).

@@ -21,13 +21,17 @@ internal class Upstream(private val resolvers: List<InetSocketAddress>) {
     fun lookup(name: String): List<Long>? {
         for (resolver in resolvers) {
             val id = random.nextInt(0x10000)
-            val reply = udp(resolver, Dns.query(id, name)) ?: continue
+            val query = Dns.query(id, name)
+            // an answer too large for a datagram comes back cut, with the flag that says to ask over tcp.
+            val reply = udp(resolver, query)?.let { if (truncated(it)) tcp(resolver, query) else it } ?: continue
 
             return Dns.addresses(reply, reply.size, id) ?: continue
         }
 
         return null
     }
+
+    private fun truncated(reply: ByteArray): Boolean = reply.size >= Dns.HEADER && reply[2].toInt() and TC != 0
 
     /** Forwards a sandbox's query unchanged and returns the first answer to it, or null when none came. */
     fun forward(query: ByteArray, tcp: Boolean): ByteArray? {
@@ -75,5 +79,6 @@ internal class Upstream(private val resolvers: List<InetSocketAddress>) {
     private companion object {
         const val TIMEOUT_MS = 3000
         const val MAX_MESSAGE = 65535
+        const val TC = 0x02
     }
 }

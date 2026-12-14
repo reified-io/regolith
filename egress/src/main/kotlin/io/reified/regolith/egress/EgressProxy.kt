@@ -12,6 +12,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -49,6 +51,11 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
     private val queries = ConcurrentHashMap<String, AtomicInteger>()
     private val reported = ConcurrentHashMap<String, Long>()
     private val threads = Thread.ofVirtual().name("egress-", 0).factory()
+    private val total = AtomicInteger()
+
+    // ends an opening that is still arriving at its deadline: a read timeout alone lets a client trickle one
+    // byte at a time and hold its connection for as long as it likes.
+    private val deadlines = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("egress-deadline").factory())
 
     private val http = ServerSocket(config.httpPort, BACKLOG, config.listen)
     private val tls = ServerSocket(config.tlsPort, BACKLOG, config.listen)
@@ -75,6 +82,7 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
     override fun close() {
         listOf(http, tls, dnsTcp, dnsUdp).forEach(AutoCloseable::close)
         open.forEach(Splice::close)
+        deadlines.shutdownNow()
     }
 
     private fun accept(server: ServerSocket, serve: (Socket, String) -> Unit) {
@@ -90,15 +98,20 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
         }.start()
     }
 
-    /** Runs one connection within its source's share of the proxy, and always closes it. */
+    /**
+     * Runs one connection within its source's share of the proxy and the proxy's own, and always closes it:
+     * the proxy serves every sandbox that names domains, so one of them must not be able to take it all.
+     */
     private fun admitted(client: Socket, serve: (Socket, String) -> Unit) {
         val source = client.inetAddress.hostAddress
         val count = connections.computeIfAbsent(source) { AtomicInteger() }
 
         try {
-            if (count.incrementAndGet() <= MAX_CONNECTIONS) serve(client, source)
+            val admitted = count.incrementAndGet() <= MAX_CONNECTIONS
+            if (total.incrementAndGet() <= MAX_TOTAL && admitted) serve(client, source)
         } catch (_: IOException) {
         } finally {
+            total.decrementAndGet()
             count.decrementAndGet()
             client.close()
         }
@@ -106,7 +119,12 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
 
     private fun proxy(client: Socket, source: String, read: (InputStream) -> Opening?, port: Int, plain: Boolean) {
         client.soTimeout = OPENING_TIMEOUT_MS
-        val opening = read(client.getInputStream()) ?: return
+        val deadline = deadlines.schedule(client::close, OPENING_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+        val opening = try {
+            read(client.getInputStream())
+        } finally {
+            deadline.cancel(false)
+        } ?: return
         val name = opening.name
         val current = policy
 
@@ -297,7 +315,8 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
 
     private companion object {
         const val BACKLOG = 256
-        const val MAX_CONNECTIONS = 256
+        const val MAX_CONNECTIONS = 64
+        const val MAX_TOTAL = 1024
         const val MAX_QUERIES = 64
         const val MAX_QUERY = 4096
         const val MAX_ATTEMPTS = 3
@@ -306,7 +325,7 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
         const val DNS_IDLE_MS = 10_000
         const val TICK_MS = 30_000
         const val IDLE_NANOS = 10L * 60 * 1_000_000_000
-        const val BUFFER_BYTES = 32 * 1024
+        const val BUFFER_BYTES = 16 * 1024
         const val REPORT_NANOS = 60L * 1_000_000_000
         const val MAX_REPORTED = 10_000
         const val UNRECOGNIZED_NAME = 112
