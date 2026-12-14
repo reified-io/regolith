@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
@@ -69,7 +70,10 @@ class FileStateStore private constructor(private val root: Path, private val loc
         dir.listDirectoryEntries("*.json").map { readRecord(it, Exec.serializer()) }
     }
 
+    // an exec outliving its sandbox — one that finished recording after the delete — has nowhere to go, and
+    // writing it would make the sandbox's directory again with no record in it.
     override suspend fun save(exec: Exec) = io {
+        if (!sandboxDir(exec.sandbox).resolve(SANDBOX_FILE).exists()) return@io
         writeRecord(execDir(exec.sandbox).resolve("${exec.id}.json"), exec, Exec.serializer())
     }
 
@@ -90,11 +94,19 @@ class FileStateStore private constructor(private val root: Path, private val loc
 
     private fun execDir(sandbox: SandboxId): Path = sandboxDir(sandbox).resolve("execs")
 
+    // synced before and after the rename: a crash then leaves the old record or the new one, and never an
+    // empty file under the record's name, which the rename alone allows on ext4 and xfs.
     private fun <T> writeRecord(file: Path, value: T, serializer: KSerializer<T>) {
         file.parent.createDirectories()
         val temporary = file.resolveSibling("${file.name}.tmp")
-        temporary.writeText(json.encodeToString(Stored.serializer(serializer), Stored(SCHEMA, value)))
+        val bytes = json.encodeToString(Stored.serializer(serializer), Stored(SCHEMA, value)).toByteArray()
+        FileChannel.open(temporary, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { channel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) channel.write(buffer)
+            channel.force(true)
+        }
         temporary.moveTo(file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        FileChannel.open(file.parent, StandardOpenOption.READ).use { it.force(true) }
     }
 
     private suspend fun <T> io(action: () -> T): T = withContext(Dispatchers.IO) { action() }

@@ -25,11 +25,13 @@ import io.reified.regolith.protocol.CreateSandboxRequest
 import io.reified.regolith.protocol.SandboxInfo
 import io.reified.regolith.protocol.SandboxPage
 import io.reified.regolith.protocol.ServerInfo
+import kotlinx.coroutines.delay
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
 import java.io.IOException
 import java.nio.channels.UnresolvedAddressException
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -134,18 +136,39 @@ public class RegolithClient(
         if (ownsRoot) root.close()
     }
 
+    /**
+     * One JSON call. A read, or a call the caller marks [idempotent], is sent again when no answer came,
+     * a few times with a pause between: asking twice cannot do twice what asking once does.
+     */
     internal suspend fun <T> call(
         method: HttpMethod,
         path: String,
         response: KSerializer<T>,
         timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+        idempotent: Boolean = method == HttpMethod.Get,
         configure: HttpRequestBuilder.() -> Unit = {},
-    ): T = exchange {
-        val result = answer(method, path, timeoutMillis) {
-            accept(ContentType.Application.Json)
-            configure()
+    ): T = retried(idempotent) {
+        exchange {
+            val result = answer(method, path, timeoutMillis) {
+                accept(ContentType.Application.Json)
+                configure()
+            }
+            RegolithJson.lenient.decodeFromString(response, result.bodyAsText())
         }
-        RegolithJson.lenient.decodeFromString(response, result.bodyAsText())
+    }
+
+    private suspend fun <T> retried(retry: Boolean, block: suspend () -> T): T {
+        var attempt = 1
+
+        while (true) {
+            try {
+                return block()
+            } catch (e: RegolithConnectionException) {
+                if (!retry || attempt >= ATTEMPTS) throw e
+                delay(RETRY_PAUSE * attempt)
+                attempt++
+            }
+        }
     }
 
     internal suspend fun send(
@@ -164,12 +187,27 @@ public class RegolithClient(
         path: String,
         configure: HttpRequestBuilder.() -> Unit,
         read: suspend (HttpResponse) -> T,
-    ): T = exchange {
-        http.prepareRequest("$base$path") { authorized(method, DEFAULT_TIMEOUT_MILLIS, configure) }.execute { response ->
-            if (!response.status.isSuccess()) throw failure(response)
-            read(response)
+    ): T = try {
+        retried(method == HttpMethod.Get) {
+            exchange {
+                http.prepareRequest("$base$path") { authorized(method, DEFAULT_TIMEOUT_MILLIS, configure) }.execute { response ->
+                    if (!response.status.isSuccess()) throw failure(response)
+                    // once a body has begun, a break in it is the server ending it — a file past its bound, an
+                    // archive that changed — and asking again would only fetch the same refusal again.
+                    try {
+                        read(response)
+                    } catch (e: IOException) {
+                        throw BodyBroken(e)
+                    }
+                }
+            }
         }
+    } catch (e: BodyBroken) {
+        throw RegolithConnectionException(checkNotNull(e.cause))
     }
+
+    /** A body that broke off after its answer began; carried past the retry, which must not see it. */
+    private class BodyBroken(cause: IOException) : RuntimeException(cause)
 
     private suspend fun answer(
         method: HttpMethod,
@@ -233,6 +271,8 @@ public class RegolithClient(
         // a call that copies a home waits for the copy, which runs at the speed of the server's disk.
         const val COPY_TIMEOUT_MILLIS = 30 * 60_000L
         const val MAX_ERROR_CHARS = 500
+        const val ATTEMPTS = 3
+        val RETRY_PAUSE = 500.milliseconds
     }
 }
 

@@ -111,17 +111,33 @@ interface SandboxRuntime {
     /** Signals every process started by one exec, detached descendants included. */
     suspend fun signal(sandbox: SandboxId, exec: ExecId, signal: Signal)
 
-    suspend fun stat(sandbox: SandboxId, path: String): FileEntry
+    /** Describes [path]; a symlink is described as itself unless [follow] asks for what it points at. */
+    suspend fun stat(sandbox: SandboxId, path: String, follow: Boolean = false): FileEntry
 
     /** Whether the sandbox user can open [path] for reading, which its mode alone does not decide. */
     suspend fun readable(sandbox: SandboxId, path: String): Boolean
 
+    /** At most [maxEntries] entries of a directory. */
     suspend fun list(sandbox: SandboxId, path: String, maxEntries: Int): List<FileEntry>
 
-    suspend fun read(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long)
+    /** Streams a file, or the part of it [range] names, into [sink], stopping the read past [maxBytes]. */
+    suspend fun read(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long, range: ByteRange? = null)
 
     /** Replaces [path] atomically, creating missing parent directories. */
     suspend fun write(sandbox: SandboxId, path: String, source: InputStream, maxBytes: Long): FileEntry
+
+    /** Streams a directory as a tar archive written by the sandbox user, stopping past [maxBytes]. */
+    suspend fun readArchive(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long)
+
+    /**
+     * Unpacks a tar archive into a directory as the sandbox user, creating the directory first. The archive
+     * is bounded while it arrives; one that ends early or past [maxBytes] fails, and what it had unpacked
+     * by then stays.
+     */
+    suspend fun writeArchive(sandbox: SandboxId, path: String, source: InputStream, maxBytes: Long)
+
+    /** How full the sandbox's home is. */
+    suspend fun homeUsage(sandbox: SandboxId): HomeUsage
 
     suspend fun delete(sandbox: SandboxId, path: String, recursive: Boolean)
 
@@ -137,6 +153,12 @@ interface SandboxRuntime {
      */
     suspend fun copyOut(sandbox: SandboxId, path: String, destination: Path, bounds: SnapshotBounds)
 }
+
+/** A part of a file: [length] bytes from [offset], or to its end when [length] is null. */
+data class ByteRange(val offset: Long, val length: Long?)
+
+/** The size of a home and how much of it is in use, in bytes, as its filesystem counts them. */
+data class HomeUsage(val totalBytes: Long, val usedBytes: Long, val freeBytes: Long)
 
 /** One file of a sandbox directory: where it is, relative to the directory, and how large. */
 data class TreeFile(val path: String, val size: Long)
@@ -242,6 +264,12 @@ interface NetworkEnforcer {
     suspend fun verifyAndRepair(): Boolean
 
     /**
+     * Starts the egress proxy again when it is gone while some session's policy needs it. Until then those
+     * sessions reach nothing by name, which is safe but not what they were given; the floor is untouched.
+     */
+    suspend fun reviveProxy()
+
+    /**
      * Applies one sandbox's policy to the traffic of [address], on top of the floor, replacing what was
      * applied before. An address with no policy applied reaches nothing, so a session is confined from
      * the moment it has an address. [policy] is never `none`: that session has no address.
@@ -262,6 +290,7 @@ interface StateStore {
 
     suspend fun execs(sandbox: SandboxId): List<Exec>
 
+    /** Writes an exec record; one whose sandbox has no record any more is dropped. */
     suspend fun save(exec: Exec)
 
     suspend fun deleteExec(sandbox: SandboxId, id: ExecId)

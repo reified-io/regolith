@@ -77,11 +77,25 @@ Layered, with dependencies pointing inward; `ArchitectureTest` enforces the impo
 
 Rules that keep it that way:
 
-- One owner per concern: sessions start and stop only through `Sessions`, an exec's lifetime belongs
-  to `Execs`, and container command lines live in `ContainerSpec` and nowhere else.
-- Interrupt before you stop: whoever ends a session marks its execs with `Execs.interrupt` first, so
-  an outcome records why it ended instead of a killed process's exit code.
-- Work inside a session holds a `Sessions.Lease` for as long as it runs; idle means no lease.
+- One owner per sandbox: `Sandboxes` holds each sandbox's record and its one lock, and everything that
+  reads the record and then acts on it — a session start, a policy change, a stop, a delete — does both
+  under that lock. `Sessions` is the pool it drives and takes no per-sandbox lock of its own; nothing
+  passes a `Sandbox` copy across the lock to start a session from.
+- Locks are taken alias, then sandbox. Code holding one sandbox's lock never waits for another's: it
+  tries it and skips it, as reclaiming a slot does.
+- A stop names the session it was decided about and is checked again under the lock, so a session
+  started since is never the one that ends. A session leaves the pool only once its container is gone;
+  one that would not go stays, marked as ending, until a later stop removes it.
+- Once a change is recorded, the work that carries it out — a policy put on a session, the second step
+  of a delete — runs under `NonCancellable`: a cancel must not leave the record and the host apart.
+- A session records why it is ending before its container goes, and a command that dies with it
+  reports that reason; no caller has to mark execs first.
+- An exec's lifetime belongs to `Execs`, and whatever fails while it is followed, it ends recorded
+  with its lease closed. Container command lines live in `ContainerSpec` and nowhere else.
+- Work inside a session holds a `Sessions.Lease` for as long as it runs; idle means no lease. Long work
+  takes its lease under the lock and runs on the lease alone.
+- A thread that blocks for as long as a command or a transfer runs does so on a dispatcher of its
+  own, never on the one every docker call and record write shares.
 - A sandbox stores an image policy, never a resolved image: `ImageCatalog` answers it at each
   session start, and only with a reference the configuration names.
 - Errors a caller can act on are `RegolithError` subtypes, mapped to status, code and title in

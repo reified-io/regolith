@@ -49,6 +49,7 @@ import io.reified.regolith.server.domain.StopReason
 import io.reified.regolith.server.domain.requireValid
 import io.reified.regolith.server.output.Frame
 import io.reified.regolith.server.output.FrameKind
+import io.reified.regolith.server.ports.HomeUsage
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
 import io.reified.regolith.protocol.PublishedSite as WirePublishedSite
@@ -57,6 +58,7 @@ import io.reified.regolith.protocol.EntryType as WireEntryType
 import io.reified.regolith.protocol.ExecOutcome as WireOutcome
 import io.reified.regolith.protocol.ExecRequest as WireExecRequest
 import io.reified.regolith.protocol.FileEntry as WireFileEntry
+import io.reified.regolith.protocol.HomeUsage as WireHomeUsage
 import io.reified.regolith.protocol.ImagePolicy as WireImagePolicy
 import io.reified.regolith.protocol.Lifecycle as WireLifecycle
 import io.reified.regolith.protocol.LifecycleSpec as WireLifecycleSpec
@@ -241,6 +243,8 @@ internal fun FileEntry.toWire() = WireFileEntry(
     modifiedAt = modifiedAt,
     mode = mode,
 )
+
+internal fun HomeUsage.toWire() = WireHomeUsage(totalBytes, usedBytes, freeBytes)
 
 internal fun ServerConfig.Defaults.toWire(image: String) = ServerDefaults(
     image = image,

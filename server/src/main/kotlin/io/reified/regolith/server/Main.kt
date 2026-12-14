@@ -99,14 +99,14 @@ private class Application(val config: ServerConfig, val store: FileStateStore) {
     val homes = HomeDisks(docker, helpers, config.namespace, config.stateDir, reserveMb = config.minFreeMb)
     val enforcer = HostFirewall(docker, helpers, config.namespace, config.blockedCidrs)
     val sessions = Sessions(runtime, homes, enforcer, health, clock, config.maxSessions, config.images)
-    val execs = Execs(store, sessions, runtime, config, clock, scope)
     // optional: without a pages role configured, the publish endpoints answer `not_implemented`.
     val publisher = config.pagesUrl?.let { PagesPublisher(it, checkNotNull(config.pagesToken)) }
-    val sandboxes = Sandboxes(store, sessions, execs, homes, publisher, config, clock)
-    val files = SandboxFiles(sandboxes, sessions, runtime, config)
+    val sandboxes = Sandboxes(store, sessions, homes, publisher, config, clock)
+    val execs = Execs(store, sandboxes, runtime, config, clock, scope)
+    val files = SandboxFiles(sandboxes, runtime, config)
     val orphans = OrphanHomes(sandboxes, homes)
     val orphanSites = OrphanSites(publisher)
-    val sites = SitePublishing(sandboxes, sessions, runtime, config, publisher, clock)
+    val sites = SitePublishing(sandboxes, runtime, config, publisher, clock)
 }
 
 /*
@@ -119,7 +119,7 @@ private fun serve(config: ServerConfig) {
     val networkGuard = NetworkGuard(app.runtime, app.enforcer, app.sandboxes, app.sessions, app.health)
     val storageGuard = StorageGuard(app.homes, app.health, config.minFreeMb * 1024 * 1024)
     val sweeper = Sweeper(app.sandboxes, app.sessions, app.execs, app.sites, app.clock)
-    val cpuGuard = CpuGuard(app.sessions, app.runtime, app.clock, config.limits.unattendedCpu)
+    val cpuGuard = CpuGuard(app.sessions, app.runtime, app.clock, config.limits.unattendedCpu, app.sandboxes::stopIfIdle)
 
     startOrExit(app) {
         app.sandboxes.load()
@@ -134,6 +134,7 @@ private fun serve(config: ServerConfig) {
     app.scope.every(15.seconds, "lifecycle sweep") { sweeper.tick() }
     app.scope.every(10.seconds, "storage guard") { storageGuard.tick() }
     app.scope.every(5.minutes, "network guard") { networkGuard.tick() }
+    app.scope.every(10.seconds, "egress watch") { networkGuard.watchProxy() }
     app.scope.every(30.seconds, "cpu guard") { cpuGuard.tick() }
     app.scope.launch { prefetch(app.runtime, config.images.allowed) }
 
@@ -143,10 +144,7 @@ private fun serve(config: ServerConfig) {
         Thread {
             log.info { "Regolith stopping" }
             server.stop(gracePeriodMillis = 1_000, timeoutMillis = 5_000)
-            runBlocking {
-                for (sandbox in app.sandboxes.all()) app.execs.interrupt(sandbox.id, StopReason.SERVER_RESTARTED)
-                app.sessions.stopAll(StopReason.SERVER_RESTARTED)
-            }
+            runBlocking { app.sandboxes.stopAll(StopReason.SERVER_RESTARTED) }
             app.scope.cancel()
             app.store.close()
         },

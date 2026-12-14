@@ -40,7 +40,7 @@ file. Bodies are JSON; unknown request fields are rejected. Errors are RFC 9457 
 - `POST /v1/sandboxes` - body optional: `{"alias":"user-23","imagePolicy":{"mode":"default"},"resources":{"cpus":1,"memoryMb":1024,"homeMb":4096},"network":{"mode":"public"},"lifecycle":{"idleStopSeconds":900,"maxSessionSeconds":86400,"retainDays":30},"env":{},"labels":{}}`. 201 created, 200 when the alias already has one.
 - `GET /v1/sandboxes?alias=user-23` - that one sandbox, or an empty page. `GET /v1/sandboxes?label=key=value&limit=100&cursor=` lists them.
 - `GET /v1/sandboxes/{id}`
-- `PATCH /v1/sandboxes/{id}` - `alias`, `imagePolicy`, `network`, `lifecycle`, `env`, `labels`, `resources` (`homeMb` never below the size the home has); a network change applies to the running session at once, the rest from the next session. `imagePolicy` is `{"mode":"default"}`, `{"mode":"track","image":"<image without its tag>"}` or `{"mode":"pin","image":"<exact image>"}`, from `limits.images`.
+- `PATCH /v1/sandboxes/{id}` - `alias`, `imagePolicy`, `network`, `lifecycle`, `env`, `labels`, `resources` (`homeMb` never below the size the home has); a network change applies to the running session at once (a session that cannot take it is stopped, `lastSessionEnd.reason` `policy_failed`), the rest from the next session. `imagePolicy` is `{"mode":"default"}`, `{"mode":"track","image":"<image without its tag>"}` or `{"mode":"pin","image":"<exact image>"}`, from `limits.images`.
 - `POST /v1/sandboxes/{id}/start`, `POST /v1/sandboxes/{id}/stop`
 - `DELETE /v1/sandboxes/{id}` - deletes the home and any published site too; there is no undo.
 - `network` allowlist: `{"mode":"allowlist","allow":[{"cidr":"140.82.112.0/20"},{"domain":"*.example.com"}]}`, each entry one of `cidr` and `domain`. A refused HTTPS connection ends with a TLS `unrecognized_name` alert, a refused HTTP request is a 403 naming the host, and a name no domain covers does not resolve.
@@ -55,15 +55,16 @@ file. Bodies are JSON; unknown request fields are rejected. Errors are RFC 9457 
 
 ## Commands
 
-- `POST /v1/sandboxes/{id}/execs` - `{"shell":"npm test","cwd":"app","env":{},"timeoutSeconds":600,"stdin":false}` or `{"argv":["python3","main.py"]}`. Returns 201 with `id` at once. Send `Idempotency-Key` to make a retry safe.
+- `POST /v1/sandboxes/{id}/execs?waitSeconds=30` - `{"shell":"npm test","cwd":"app","env":{},"timeoutSeconds":600,"stdin":false}` or `{"argv":["python3","main.py"]}`. Returns 201 with the first page of output, the same shape as `output` below; `waitSeconds` (optional, up to 30) holds it until the command finishes, so a short command is one request with `complete: true` and the outcome in `exec`. `env` names may not start with `REGOLITH_`. Send `Idempotency-Key` to make a retry safe.
 - `GET /v1/sandboxes/{id}/execs/{exec}?waitSeconds=30` - status and, when finished, `outcome`: `exited` with `exitCode` (and `reason` `oom_killed` or `pids_limited` when a limit explains it), `timed_out`, `canceled`, or `interrupted` with `reason`. `container_exited` means a command killed the session's idle process (`pkill sleep`, `kill -9 -1`) and `unresponsive` that leftovers filled the process limit; either way the retry runs in a fresh session on the same home.
-- `GET /v1/sandboxes/{id}/execs/{exec}/output?offset=0&waitSeconds=20&maxBytes=65536` - `{"frames":[{"kind":"stdout","text":"...","end":42}],"nextOffset":42,"complete":false,"exec":{...}}`. Loop with `offset = nextOffset` until `complete`; `maxBytes` bounds a page, which still carries at least one frame. `exec` is the exec as of this page, so following a command needs no second request for its status. Output is kept on the server: after a disconnect, resume from the last offset. With `Accept: text/event-stream` the same output arrives as server-sent events, ending with `event: end`.
+- `GET /v1/sandboxes/{id}/execs/{exec}/output?offset=0&waitSeconds=20&maxBytes=65536` - `{"frames":[{"kind":"stdout","text":"...","end":42}],"nextOffset":42,"complete":false,"exec":{...}}`. `tailBytes=4096` instead of `offset` starts near the end, where a failure explains itself. Loop with `offset = nextOffset` until `complete`; `maxBytes` bounds a page, which still carries at least one frame. `exec` is the exec as of this page, so following a command needs no second request for its status. Output is kept on the server: after a disconnect, resume from the last offset. With `Accept: text/event-stream` the same output arrives as server-sent events, ending with `event: end`.
 - `POST /v1/sandboxes/{id}/execs/{exec}/stdin?close=true` - raw bytes; only for execs started with `"stdin":true`.
 - `POST /v1/sandboxes/{id}/execs/{exec}/cancel`
 - `GET /v1/sandboxes/{id}/execs` - recent execs, newest first.
 
-To run a command and wait for its result: start it, then loop over `output` until `complete`. The last
-page carries the finished exec, `outcome` and all.
+To run a command and wait for its result: start it with `waitSeconds=30`; if that page is not `complete`,
+loop over `output` from its `nextOffset` until it is. The last page carries the finished exec, `outcome`
+and all.
 
 ## Publishing to the web
 
@@ -85,9 +86,11 @@ says so.
 
 Paths are absolute or relative to `/home/sandbox`.
 
-- `GET /v1/sandboxes/{id}/files/content?path=notes/a.txt&maxBytes=1048576` - raw bytes; a file larger than `maxBytes` (optional) is refused with `payload_too_large` before any byte is sent.
+- `GET /v1/sandboxes/{id}/files/content?path=notes/a.txt&maxBytes=1048576` - raw bytes; a file larger than `maxBytes` (optional) is refused with `payload_too_large` before any byte is sent. `offset=` and `length=` read a part of a large file. Only regular files are read.
 - `PUT /v1/sandboxes/{id}/files/content?path=notes/a.txt` - raw bytes in the body; replaces atomically, creates parent directories.
-- `GET /v1/sandboxes/{id}/files/entries?path=notes` - directory listing.
+- `GET /v1/sandboxes/{id}/files/archive?path=project` - the directory as a tar archive. `PUT` the same path with a tar body unpacks it there, creating the directory.
+- `GET /v1/sandboxes/{id}/files/entries?path=notes` - directory listing; `truncated: true` means more than were returned.
+- `GET /v1/sandboxes/{id}/files/usage` - `{"totalBytes","usedBytes","freeBytes"}` of the home.
 - `GET /v1/sandboxes/{id}/files/stat?path=notes/a.txt`
 - `DELETE /v1/sandboxes/{id}/files?path=notes&recursive=true`
 

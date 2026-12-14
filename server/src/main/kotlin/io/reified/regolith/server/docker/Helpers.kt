@@ -78,7 +78,7 @@ class Helpers(private val image: String, private val namespace: String) {
         "--security-opt=no-new-privileges",
         "--pids-limit=256", "--memory=256m", "--memory-swap=256m",
         "--log-driver=none",
-        "--env", "JAVA_OPTS=-Xmx96m -XX:+UseSerialGC -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Dkotlin-logging.logStartupMessage=false",
+        "--env", "JAVA_OPTS=-Xmx96m -XX:+ExitOnOutOfMemoryError -XX:+UseSerialGC -XX:-UsePerfData -XX:TieredStopAtLevel=1 -Dkotlin-logging.logStartupMessage=false",
         "--entrypoint", "/opt/regolith/bin/server",
         image, "egress",
         "--listen", gateway,

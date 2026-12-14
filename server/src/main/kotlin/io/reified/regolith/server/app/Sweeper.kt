@@ -1,7 +1,9 @@
 package io.reified.regolith.server.app
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.reified.regolith.server.domain.RegolithError
 import io.reified.regolith.server.domain.Sandbox
+import io.reified.regolith.server.domain.SandboxId
 import io.reified.regolith.server.domain.StopReason
 import io.reified.regolith.server.ports.HomeStore
 import io.reified.regolith.server.ports.NetworkEnforcer
@@ -9,6 +11,7 @@ import io.reified.regolith.server.ports.SandboxNetwork
 import io.reified.regolith.server.ports.SandboxRuntime
 import kotlinx.coroutines.CancellationException
 import kotlin.time.Clock
+import kotlin.time.Instant
 
 /**
  * Applies lifecycles: ends sessions whose container has exited, stops sessions past their maximum
@@ -33,14 +36,20 @@ class Sweeper(
     suspend fun tick() {
         val now = clock.now()
 
+        // each stop names the session it was decided about, and checks again under the sandbox's lock: one
+        // started or used since is not the one that expired or idled.
         for ((id, session) in sessions.snapshot()) {
-            val sandbox = sandboxes.find(id) ?: continue
+            // one whose container could not be removed is tried again, for the reason it was ending for.
+            session.endReason?.let { reason ->
+                stopAgain(id, session, reason)
+                continue
+            }
             if (execs.endIfExited(id, session)) continue
             if (now >= session.expiresAt) {
-                log.info { "Session reached its maximum lifetime: sandbox=[$id]" }
-                sandboxes.stop(id, StopReason.SESSION_EXPIRED)
-            } else if (!session.busy && now - session.lastActiveAt >= sandbox.lifecycle.idleStop) {
-                sessions.stopIfIdle(id, StopReason.IDLE)
+                if (sandboxes.stopSession(id, session, StopReason.SESSION_EXPIRED)) log.info { "Session reached its maximum lifetime: sandbox=[$id]" }
+            } else if (!session.busy && idle(id, session, now)) {
+                // the idle window is read again under the lock, where a change to it is already in the record.
+                sandboxes.stopSession(id, session, StopReason.IDLE) { !it.busy && idle(id, it, clock.now()) }
             }
         }
 
@@ -58,17 +67,30 @@ class Sweeper(
         }
     }
 
+    private fun idle(id: SandboxId, session: Sessions.Session, now: Instant): Boolean {
+        val window = sandboxes.find(id)?.lifecycle?.idleStop ?: return false
+
+        return now - session.lastActiveAt >= window
+    }
+
+    private suspend fun stopAgain(id: SandboxId, session: Sessions.Session, reason: StopReason) {
+        try {
+            if (sandboxes.stopSession(id, session, reason)) log.info { "Session stopped on a later try: sandbox=[$id] reason=[$reason]" }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn(e) { "Session still cannot be stopped: sandbox=[$id]" }
+        }
+    }
+
     // a home that cannot be taken apart stays for the next tick; the sandboxes after it are still swept.
     private suspend fun retain(sandbox: Sandbox) {
         try {
-            if (sandbox.site == null) {
-                log.info { "Sandbox past retention: sandbox=[${sandbox.id}]" }
-                sandboxes.delete(sandbox.id)
-            } else {
-                sandboxes.releaseHome(sandbox.id)
-            }
+            sandboxes.applyRetention(sandbox.id)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: RegolithError.NotFound) {
+            // deleted meanwhile.
         } catch (e: Exception) {
             log.warn(e) { "Sandbox past retention could not be swept: sandbox=[${sandbox.id}]" }
         }
@@ -124,8 +146,14 @@ class NetworkGuard(
         health.report(Health.NETWORK, ok = false, detail = "The network floor is being restored; sessions are refused")
         log.error { "Network policy lost; stopping every session" }
         if (!stopAll()) return
-        // a start already past the health check finishes first, and none begins on a network without a floor.
-        if (sessions.withoutStarts { reinstalled() }) return
+        // a start already past the health check finishes first and is stopped here with the rest, before the
+        // floor goes back; none begins on a network without a floor.
+        when (sessions.withoutStarts { if (stopAll()) reinstalled() else null }) {
+            true -> return
+            // a session that would not stop: the next tick starts over rather than put the floor back under it.
+            null -> return
+            false -> Unit
+        }
         latched = true
         health.report(Health.NETWORK, ok = false, detail = "The network policy could not be restored; sandboxes are stopped")
         log.error { "Network policy not restorable; sandboxes are stopped until the server is restarted" }
@@ -140,19 +168,25 @@ class NetworkGuard(
     private suspend fun stopAll(): Boolean {
         var stopped = true
 
-        for (id in sessions.snapshot().keys) {
+        for ((id, session) in sessions.snapshot()) {
             try {
-                sandboxes.stop(id, StopReason.POLICY_FAILED)
+                sandboxes.stopSession(id, session, StopReason.POLICY_FAILED)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (sessions.get(id) == null) continue
+                if (sessions.get(id) !== session) continue
                 log.error(e) { "Session would not stop: sandbox=[$id]" }
                 stopped = false
             }
         }
 
         return stopped
+    }
+
+    /** Brings the egress proxy back between full checks: the sessions that name domains reach nothing without it. */
+    suspend fun watchProxy() {
+        if (latched) return
+        enforcer.reviveProxy()
     }
 
     private suspend fun repaired(): Boolean = try {

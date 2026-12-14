@@ -5,6 +5,7 @@ import io.reified.regolith.server.domain.ExecId
 import io.reified.regolith.server.domain.Sandbox
 import io.reified.regolith.server.domain.SandboxLayout
 import io.reified.regolith.server.domain.SandboxId
+import io.reified.regolith.server.ports.ByteRange
 import io.reified.regolith.server.ports.ExecSpec
 import io.reified.regolith.server.ports.HomeMount
 import io.reified.regolith.server.ports.Signal
@@ -129,13 +130,38 @@ class ContainerSpec(
         signal.name,
     )
 
-    fun stat(sandbox: SandboxId, path: String): List<String> =
-        helperArgs(sandbox, listOf("stat", "--printf", """%F\0%s\0%Y\0%a\0""", "--", path))
+    fun stat(sandbox: SandboxId, path: String, follow: Boolean = false): List<String> =
+        helperArgs(sandbox, listOf("stat") + (if (follow) listOf("--dereference") else emptyList()) + listOf("--printf", """%F\0%s\0%Y\0%a\0""", "--", path))
 
     fun list(sandbox: SandboxId, path: String): List<String> =
         helperArgs(sandbox, listOf("find", path, "-mindepth", "1", "-maxdepth", "1", "-printf", """%f\0%y\0%s\0%T@\0%m\0"""))
 
-    fun read(sandbox: SandboxId, path: String): List<String> = helperArgs(sandbox, listOf("cat", "--", path))
+    /**
+     * A file, or [range] of it: `dd` counts the offset and the length in bytes, not in blocks. It opens the
+     * file without blocking, so a fifo swapped in after the server checked the path ends the read at once
+     * instead of holding it open for a writer that never comes; for a regular file the flag changes nothing.
+     */
+    fun read(sandbox: SandboxId, path: String, range: ByteRange? = null): List<String> = helperArgs(
+        sandbox,
+        listOf("dd", "if=$path", "bs=64K", "iflag=nonblock,skip_bytes,count_bytes", "skip=${range?.offset ?: 0}", "status=none") +
+            listOfNotNull(range?.length?.let { "count=$it" }),
+    )
+
+    /** A directory as a tar archive on stdout, written by the sandbox user. */
+    fun archiveOut(sandbox: SandboxId, path: String): List<String> = helperArgs(sandbox, listOf("tar", "-C", path, "-cf", "-", "."))
+
+    /**
+     * A tar archive from stdin, unpacked into a directory made first if it is missing. GNU tar refuses
+     * members that climb out with `..`, and the sandbox user can write nowhere a command could not.
+     */
+    fun archiveIn(sandbox: SandboxId, path: String): List<String> = listOf(
+        "exec", "--interactive", "--user", "${SandboxLayout.UID}:${SandboxLayout.UID}", "--env", HELPER_PATH, container(sandbox),
+        "/bin/sh", "-c", """mkdir -p -- "${'$'}1" && exec tar -C "${'$'}1" -xf - --no-same-owner""", "regolith-unpack", path,
+    )
+
+    /** The home's filesystem: block size, blocks, free blocks, and blocks free to the sandbox user. */
+    fun homeUsage(sandbox: SandboxId): List<String> =
+        helperArgs(sandbox, listOf("stat", "--file-system", "--printf", "%S %b %f %a", SandboxLayout.HOME))
 
     /** Whether the sandbox user can open [path]; its mode alone does not decide, ownership does too. */
     fun readable(sandbox: SandboxId, path: String): List<String> = helper(sandbox, """test -r "${'$'}1"""", path)

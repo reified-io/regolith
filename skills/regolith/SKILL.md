@@ -55,14 +55,18 @@ it when you need a detail this file leaves out.
 BOX=$(curl -s -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Type: application/json' \
   -d '{"alias":"user-23"}' "$REGOLITH_URL/v1/sandboxes" | jq -r .id)
 
-EXEC=$(curl -s -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Type: application/json' \
+# waitSeconds holds the answer until the command ends: a short one comes back complete, with its outcome
+curl -s -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Type: application/json' \
   -d '{"shell":"python3 -c \"import platform; print(platform.system())\"","timeoutSeconds":120}' \
-  "$REGOLITH_URL/v1/sandboxes/$BOX/execs" | jq -r .id)
+  "$REGOLITH_URL/v1/sandboxes/$BOX/execs?waitSeconds=30" | jq '{complete, nextOffset, id: .exec.id, outcome: .exec.outcome}'
 
-# loop on nextOffset until complete; the last page carries the finished exec in `exec`
+# not complete yet: read on from nextOffset until it is; the last page carries the finished exec
 curl -s -H "Authorization: Bearer $REGOLITH_TOKEN" \
-  "$REGOLITH_URL/v1/sandboxes/$BOX/execs/$EXEC/output?waitSeconds=20" | jq '.exec.outcome'
+  "$REGOLITH_URL/v1/sandboxes/$BOX/execs/$EXEC/output?offset=$NEXT&waitSeconds=20" | jq '.exec.outcome'
 ```
+
+A build that failed after pages of output explains itself at the end: `output?tailBytes=4096` reads only
+that.
 
 Reading an outcome:
 
@@ -90,7 +94,8 @@ curl -s -H "Authorization: Bearer $REGOLITH_TOKEN" \
 ```
 
 Relative paths start at `/home/sandbox`. Writes replace the file atomically and create parent
-directories.
+directories. A large file is read in parts with `offset=` and `length=`; a whole project moves in or out
+as a tar archive through `files/archive?path=`, and `files/usage` says how much room the home has left.
 
 ## Publishing a page to the web
 

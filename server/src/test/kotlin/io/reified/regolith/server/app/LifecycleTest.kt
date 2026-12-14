@@ -27,7 +27,7 @@ class LifecycleTest {
         TestServer().use { server ->
             val sandbox = server.sandbox("swept", SandboxRequest(lifecycle = LifecycleRequest(idleStop = 60.seconds)))
             val name = sandbox.id
-            val exec = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("sleep")), null)
+            val exec = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("sleep")), null)
 
             server.clock.advance(2.minutes)
             server.sweeper.tick()
@@ -47,7 +47,7 @@ class LifecycleTest {
         TestServer().use { server ->
             val sandbox = server.sandbox("swept", SandboxRequest(lifecycle = LifecycleRequest(idleStop = 5.minutes, maxSession = 10.minutes)))
             val name = sandbox.id
-            val exec = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("sleep")), null)
+            val exec = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("sleep")), null)
 
             server.clock.advance(11.minutes)
             server.sweeper.tick()
@@ -61,13 +61,13 @@ class LifecycleTest {
         TestServer().use { server ->
             val sandbox = server.sandbox("killed")
             val name = sandbox.id
-            val running = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("sleep")), null)
+            val running = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("sleep")), null)
 
             server.runtime.exitContainer(name)
 
             assertEquals(ExecOutcome.Interrupted(StopReason.CONTAINER_EXITED), server.execs.await(name, running.id, 10.seconds).outcome)
             assertEquals(StopReason.CONTAINER_EXITED, server.sessions.lastEnd(name)?.reason)
-            val next = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("echo hi")), null)
+            val next = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("echo hi")), null)
             assertEquals(ExecOutcome.Exited(0), server.execs.await(name, next.id, 10.seconds).outcome)
             assertEquals(2, server.runtime.started.count { it == name }, "the next command runs in a new container")
         }
@@ -78,12 +78,12 @@ class LifecycleTest {
         TestServer().use { server ->
             val sandbox = server.sandbox("slow-to-stop")
             val name = sandbox.id
-            val running = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("sleep")), null)
+            val running = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("sleep")), null)
 
             server.runtime.exitContainerAfter(name, code = 143, lag = 300.milliseconds)
 
             assertEquals(ExecOutcome.Interrupted(StopReason.CONTAINER_EXITED), server.execs.await(name, running.id, 10.seconds).outcome)
-            val next = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("echo hi")), null)
+            val next = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("echo hi")), null)
             assertEquals(ExecOutcome.Exited(0), server.execs.await(name, next.id, 10.seconds).outcome)
         }
     }
@@ -92,7 +92,7 @@ class LifecycleTest {
     fun `a command killed by a signal in a container that lives on stays its own failure`() = runBlocking {
         TestServer().use { server ->
             val sandbox = server.sandbox("signaled")
-            val exec = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("exit 143")), null)
+            val exec = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("exit 143")), null)
 
             assertEquals(ExecOutcome.Exited(143), server.execs.await(sandbox.id, exec.id, 10.seconds).outcome)
             assertTrue(server.sessions.get(sandbox.id) != null)
@@ -107,7 +107,7 @@ class LifecycleTest {
             server.sandboxes.start(name)
             server.runtime.exitContainer(name)
 
-            val exec = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("echo hi")), null)
+            val exec = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("echo hi")), null)
 
             assertEquals(ExecOutcome.Interrupted(StopReason.CONTAINER_EXITED), server.execs.await(name, exec.id, 10.seconds).outcome)
             assertNull(server.sessions.get(name))
@@ -118,7 +118,7 @@ class LifecycleTest {
     fun `a failing command in a live container stays its own failure`() = runBlocking {
         TestServer().use { server ->
             val sandbox = server.sandbox("failing")
-            val exec = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("exit 7")), null)
+            val exec = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("exit 7")), null)
 
             assertEquals(ExecOutcome.Exited(7), server.execs.await(sandbox.id, exec.id, 10.seconds).outcome)
             assertTrue(server.sessions.get(sandbox.id) != null)
@@ -130,8 +130,8 @@ class LifecycleTest {
         TestServer().use { server ->
             val sandbox = server.sandbox("flooded")
             val name = sandbox.id
-            val flood = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("sleep")), null)
-            val other = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("sleep")), null)
+            val flood = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("sleep")), null)
+            val other = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("sleep")), null)
             server.runtime.unreachable += name
 
             server.execs.cancel(name, flood.id)
@@ -150,11 +150,11 @@ class LifecycleTest {
             server.sandboxes.start(name)
             server.runtime.unreachable += name
 
-            val exec = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("echo hi")), null)
+            val exec = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("echo hi")), null)
 
             assertEquals(ExecOutcome.Interrupted(StopReason.UNRESPONSIVE), server.execs.await(name, exec.id, 10.seconds).outcome)
             assertEquals(StopReason.UNRESPONSIVE, server.sessions.lastEnd(name)?.reason)
-            val next = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("echo hi")), null)
+            val next = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("echo hi")), null)
             assertEquals(ExecOutcome.Exited(0), server.execs.await(name, next.id, 10.seconds).outcome)
         }
     }
@@ -164,10 +164,10 @@ class LifecycleTest {
         TestServer().use { server ->
             val sandbox = server.sandbox("crowded")
             val name = sandbox.id
-            val build = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("sleep")), null)
+            val build = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("sleep")), null)
             server.runtime.unreachable += name
 
-            val exec = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("echo hi")), null)
+            val exec = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("echo hi")), null)
 
             assertEquals(126, (server.execs.await(name, exec.id, 10.seconds).outcome as ExecOutcome.Exited).code)
             assertTrue(server.sessions.get(name) != null, "what fills a busy session may be a real build")
@@ -181,7 +181,7 @@ class LifecycleTest {
         TestServer().use { server ->
             val sandbox = server.sandbox("stuck")
             val name = sandbox.id
-            val exec = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("sleep"), timeout = 1.seconds), null)
+            val exec = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("sleep"), timeout = 1.seconds), null)
             server.runtime.unreachable += name
 
             assertEquals(ExecOutcome.TimedOut, server.execs.await(name, exec.id, 20.seconds).outcome)
@@ -196,7 +196,7 @@ class LifecycleTest {
             val sandbox = server.sandbox("ephemeral", SandboxRequest(lifecycle = LifecycleRequest(idleStop = 60.seconds, retain = 0.days)))
             val ephemeral = sandbox.id
             server.sandboxes.start(ephemeral)
-            assertEquals(ExecOutcome.Exited(0), server.execs.await(ephemeral, server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("echo hi")), null).id, 10.seconds).outcome)
+            assertEquals(ExecOutcome.Exited(0), server.execs.await(ephemeral, server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("echo hi")), null).id, 10.seconds).outcome)
 
             server.clock.advance(2.minutes)
             server.sweeper.tick()
@@ -291,7 +291,7 @@ class LifecycleTest {
         TestServer().use { server ->
             val name = server.sandbox("burner").id
             server.sandboxes.start(name)
-            val guard = CpuGuard(server.sessions, server.runtime, server.clock, limit = 60.seconds)
+            val guard = CpuGuard(server.sessions, server.runtime, server.clock, limit = 60.seconds, server.sandboxes::stopIfIdle)
 
             server.guardTick(name, guard, cpuMicros = 0)
             server.guardTick(name, guard, cpuMicros = 40_000_000)
@@ -309,10 +309,10 @@ class LifecycleTest {
             val sandbox = server.sandbox("busy")
             val name = sandbox.id
             server.sandboxes.start(name)
-            val guard = CpuGuard(server.sessions, server.runtime, server.clock, limit = 60.seconds)
+            val guard = CpuGuard(server.sessions, server.runtime, server.clock, limit = 60.seconds, server.sandboxes::stopIfIdle)
             server.guardTick(name, guard, cpuMicros = 0)
 
-            val exec = server.execs.start(sandbox, ExecRequest(ExecCommand.Shell("sleep")), null)
+            val exec = server.execs.start(sandbox.id, ExecRequest(ExecCommand.Shell("sleep")), null)
             server.guardTick(name, guard, cpuMicros = 500_000_000)
             server.execs.cancel(name, exec.id)
             server.execs.await(name, exec.id, 10.seconds)
@@ -329,7 +329,7 @@ class LifecycleTest {
         TestServer().use { server ->
             val name = server.sandbox("unreadable").id
             server.sandboxes.start(name)
-            val guard = CpuGuard(server.sessions, server.runtime, server.clock, limit = 60.seconds)
+            val guard = CpuGuard(server.sessions, server.runtime, server.clock, limit = 60.seconds, server.sandboxes::stopIfIdle)
             server.runtime.unreachable += name
 
             server.guardTick(name, guard, cpuMicros = 0)
@@ -346,7 +346,7 @@ class LifecycleTest {
         TestServer().use { server ->
             val name = server.sandbox("exited").id
             server.sandboxes.start(name)
-            val guard = CpuGuard(server.sessions, server.runtime, server.clock, limit = 60.seconds)
+            val guard = CpuGuard(server.sessions, server.runtime, server.clock, limit = 60.seconds, server.sandboxes::stopIfIdle)
             server.runtime.exitContainer(name)
 
             repeat(3) { server.guardTick(name, guard, cpuMicros = 0) }

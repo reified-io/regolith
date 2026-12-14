@@ -38,12 +38,15 @@ import io.reified.regolith.protocol.SandboxPage
 import io.reified.regolith.protocol.SnapshotPage
 import io.reified.regolith.protocol.UpdateSandboxRequest
 import io.reified.regolith.protocol.UpdateSiteRequest
+import io.reified.regolith.server.app.OutputSlice
+import io.reified.regolith.server.app.ReadFrom
 import io.reified.regolith.server.app.Services
 import io.reified.regolith.server.domain.Alias
 import io.reified.regolith.server.domain.RegolithError
 import io.reified.regolith.server.domain.Sandbox
 import io.reified.regolith.server.domain.SnapshotNote
 import io.reified.regolith.server.domain.requireValid
+import io.reified.regolith.server.ports.ByteRange
 import kotlinx.io.readByteArray
 import kotlin.time.Duration
 
@@ -133,11 +136,16 @@ internal fun Route.sandboxRoutes(services: Services) = route("/sandboxes") {
 internal fun Route.execRoutes(services: Services) = route("/sandboxes/{id}/execs") {
     val execs = services.execs
 
+    // with waitSeconds the answer holds the command's first page of output once it has finished, or what it
+    // printed by then: a short command is one round trip.
     post {
         val request = call.jsonBody(ExecRequest.serializer())
-        val sandbox = services.sandboxes.markUsed(call.sandboxId())
+        val sandbox = call.sandboxId()
+        val wait = call.waitParameter()
         val exec = execs.start(sandbox, request.toDomain(), call.request.headers[IDEMPOTENCY_KEY_HEADER])
-        call.respond(HttpStatusCode.Created, exec.toInfo(execs.stdinOpen(exec.id)))
+        if (wait > Duration.ZERO) execs.await(sandbox, exec.id, wait)
+        val slice = execs.read(sandbox, exec.id, ReadFrom.Offset(0), PAGE_BYTES, Duration.ZERO)
+        call.respond(HttpStatusCode.Created, slice.toPage(execs.stdinOpen(exec.id)))
     }
     get {
         val sandbox = call.sandboxId()
@@ -170,19 +178,20 @@ internal fun Route.execRoutes(services: Services) = route("/sandboxes/{id}/execs
                 // document: once sse has sent its headers an error only ends the stream, and a client
                 // reads an empty one as a command that printed nothing.
                 install(BeforeStream) {
-                    check = { call -> execs.read(call.sandboxId(), call.execId(), call.streamOffset(), maxBytes = 1, wait = Duration.ZERO) }
+                    check = { call -> execs.read(call.sandboxId(), call.execId(), call.streamFrom(), maxBytes = 1, wait = Duration.ZERO) }
                 }
                 sse {
                     val sandbox = call.sandboxId()
                     val id = call.execId()
-                    var offset = call.streamOffset()
+                    var from = call.streamFrom()
                     while (true) {
-                        val slice = execs.read(sandbox, id, offset, PAGE_BYTES, MAX_WAIT)
+                        val slice = execs.read(sandbox, id, from, PAGE_BYTES, MAX_WAIT)
                         for (frame in slice.frames) {
                             val wire = frame.toWire()
                             send(ServerSentEvent(RegolithJson.strict.encodeToString(OutputFrame.serializer(), wire), wire.kind.name.lowercase(), frame.end.toString()))
                         }
-                        offset = slice.nextOffset
+                        val offset = slice.nextOffset
+                        from = ReadFrom.Offset(offset)
                         if (slice.complete) {
                             val info = slice.exec.toInfo(stdinOpen = false)
                             send(ServerSentEvent(RegolithJson.strict.encodeToString(ExecInfo.serializer(), info), "end", offset.toString()))
@@ -193,12 +202,10 @@ internal fun Route.execRoutes(services: Services) = route("/sandboxes/{id}/execs
                 }
             }
             get {
-                val query = call.request.queryParameters
-                val offset = query["offset"]?.let { it.toLongOrNull() ?: throw RegolithError.Invalid("offset must be a whole number") } ?: 0L
+                val from = call.readFrom(call.longParameter("offset"))
                 val maxBytes = call.maxBytesParameter()?.coerceAtMost(PAGE_BYTES.toLong())?.toInt() ?: PAGE_BYTES
-                val slice = execs.read(call.sandboxId(), call.execId(), offset, maxBytes, call.waitParameter())
-                val exec = slice.exec.toInfo(execs.stdinOpen(slice.exec.id))
-                call.respond(OutputPage(slice.frames.map { it.toWire() }, slice.nextOffset, slice.complete, exec))
+                val slice = execs.read(call.sandboxId(), call.execId(), from, maxBytes, call.waitParameter())
+                call.respond(slice.toPage(execs.stdinOpen(slice.exec.id)))
             }
         }
     }
@@ -213,19 +220,36 @@ internal fun Route.fileRoutes(services: Services) = route("/sandboxes/{id}/files
     get("/content") {
         val sandbox = call.sandboxId()
         val path = call.pathParameter()
-        val limit = files.openForRead(sandbox, path, call.maxBytesParameter())
-        call.respondOutputStream(ContentType.Application.OctetStream, HttpStatusCode.OK) { files.read(sandbox, path, this, limit) }
+        val offset = call.longParameter("offset")
+        val length = call.longParameter("length")
+        val range = if (offset == null && length == null) null else ByteRange(offset ?: 0, length)
+        val limit = files.openForRead(sandbox, path, call.maxBytesParameter(), range)
+        call.respondOutputStream(ContentType.Application.OctetStream, HttpStatusCode.OK) { files.read(sandbox, path, this, limit, range) }
     }
     put("/content") {
         val entry = files.write(call.sandboxId(), call.pathParameter(), call.receiveStream(), call.request.contentLength())
         call.respond(entry.toWire())
     }
+    get("/archive") {
+        val sandbox = call.sandboxId()
+        val path = call.pathParameter()
+        files.openArchive(sandbox, path)
+        call.respondOutputStream(TAR, HttpStatusCode.OK) { files.readArchive(sandbox, path, this) }
+    }
+    put("/archive") {
+        files.writeArchive(call.sandboxId(), call.pathParameter(), call.receiveStream(), call.request.contentLength())
+        call.respond(HttpStatusCode.NoContent)
+    }
     get("/entries") {
         val path = call.pathParameter()
-        call.respond(DirectoryListing(path, files.list(call.sandboxId(), path).map { it.toWire() }))
+        val listing = files.list(call.sandboxId(), path)
+        call.respond(DirectoryListing(path, listing.entries.map { it.toWire() }, listing.truncated))
     }
     get("/stat") {
         call.respond(files.stat(call.sandboxId(), call.pathParameter()).toWire())
+    }
+    get("/usage") {
+        call.respond(files.homeUsage(call.sandboxId()).toWire())
     }
     delete {
         files.delete(call.sandboxId(), call.pathParameter(), recursive = call.request.queryParameters["recursive"] == "true")
@@ -233,8 +257,29 @@ internal fun Route.fileRoutes(services: Services) = route("/sandboxes/{id}/files
     }
 }
 
-private fun ApplicationCall.streamOffset(): Long = (request.headers["Last-Event-ID"] ?: request.queryParameters["offset"])
-    ?.let { it.toLongOrNull() ?: throw RegolithError.Invalid("offset must be a whole number") } ?: 0L
+private fun OutputSlice.toPage(stdinOpen: Boolean) =
+    OutputPage(frames.map { it.toWire() }, nextOffset, complete, exec.toInfo(stdinOpen))
+
+/** A whole-number query parameter, or null when the caller gave none. */
+private fun ApplicationCall.longParameter(name: String): Long? =
+    request.queryParameters[name]?.let { it.toLongOrNull() ?: throw RegolithError.Invalid("$name must be a whole number") }
+
+/**
+ * Where a stream starts: after `Last-Event-ID` when it resumes — a browser reconnects with the same URL, so
+ * that header wins over `tailBytes` — else at `offset` or `tailBytes` from the end.
+ */
+private fun ApplicationCall.streamFrom(): ReadFrom {
+    val resumed = request.headers["Last-Event-ID"]?.let { it.toLongOrNull() ?: throw RegolithError.Invalid("Last-Event-ID must be a whole number") }
+
+    return resumed?.let(ReadFrom::Offset) ?: readFrom(longParameter("offset"))
+}
+
+private fun ApplicationCall.readFrom(offset: Long?): ReadFrom {
+    val tail = longParameter("tailBytes")
+    requireValid(offset == null || tail == null) { "Give offset or tailBytes, not both" }
+
+    return tail?.let(ReadFrom::Tail) ?: ReadFrom.Offset(offset ?: 0)
+}
 
 private class BeforeStreamConfig {
     var check: suspend (ApplicationCall) -> Unit = {}
@@ -255,6 +300,7 @@ private object EventStreamRequested : RouteSelector() {
     override fun toString(): String = "(accept text/event-stream)"
 }
 
+private val TAR = ContentType("application", "x-tar")
 private const val DEFAULT_PAGE = 100
 private const val PAGE_BYTES = 256 * 1024
 private const val MAX_STDIN_BYTES = 1024 * 1024

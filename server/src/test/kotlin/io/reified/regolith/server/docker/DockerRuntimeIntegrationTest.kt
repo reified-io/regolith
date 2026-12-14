@@ -10,6 +10,7 @@ import io.reified.regolith.server.domain.RegolithError
 import io.reified.regolith.server.domain.Resources
 import io.reified.regolith.server.domain.Sandbox
 import io.reified.regolith.server.domain.SandboxId
+import io.reified.regolith.server.ports.ByteRange
 import io.reified.regolith.server.ports.ExecSpec
 import io.reified.regolith.server.ports.HomeMount
 import io.reified.regolith.server.ports.Signal
@@ -124,6 +125,37 @@ class DockerRuntimeIntegrationTest {
                 } finally {
                     snapshot.toFile().deleteRecursively()
                 }
+                // a range is counted in bytes, and a read past the end is empty, not an error.
+                val part = ByteArrayOutputStream()
+                runtime.read(name, "/tmp/probe/nested/file.txt", part, 1024, ByteRange(offset = 6, length = 4))
+                assertEquals("rego", part.toString())
+                val rest = ByteArrayOutputStream()
+                runtime.read(name, "/tmp/probe/nested/file.txt", rest, 1024, ByteRange(offset = 10, length = null))
+                assertEquals("lith", rest.toString())
+                // a symlink is described as itself unless the read asks what it points at, and a fifo is neither.
+                assertEquals(EntryType.SYMLINK, runtime.stat(name, "/tmp/probe/escape").type)
+                assertEquals(EntryType.FILE, runtime.stat(name, "/tmp/probe/escape", follow = true).type)
+                docker.run(listOf("exec", spec.container(name), "mkfifo", "/tmp/fifo")).requireOk("making a fifo")
+                assertEquals(EntryType.OTHER, runtime.stat(name, "/tmp/fifo", follow = true).type)
+                // a fifo swapped in after that check: the read opens it without blocking and ends at once.
+                val fromFifo = ByteArrayOutputStream()
+                withTimeout(10.seconds) { runtime.read(name, "/tmp/fifo", fromFifo, 1024) }
+                assertEquals(0, fromFifo.size())
+
+                // an archive out of one directory unpacks into another, as the sandbox user, bounded both ways.
+                val archive = ByteArrayOutputStream()
+                runtime.readArchive(name, "/tmp/probe/deep", archive, 1024L * 1024)
+                runtime.writeArchive(name, "/tmp/unpacked/here", archive.toByteArray().inputStream(), 1024L * 1024)
+                val unpacked = ByteArrayOutputStream()
+                runtime.read(name, "/tmp/unpacked/here/app.js", unpacked, 1024)
+                assertEquals("js", unpacked.toString())
+                assertFailsWith<RegolithError.TooLarge> { runtime.readArchive(name, "/tmp/probe", ByteArrayOutputStream(), 100) }
+                assertFailsWith<RegolithError.TooLarge> { runtime.writeArchive(name, "/tmp/unpacked", archive.toByteArray().inputStream(), 100) }
+                assertFailsWith<RegolithError.Invalid> { runtime.writeArchive(name, "/tmp/unpacked", "not an archive".byteInputStream(), 1024) }
+
+                val usage = runtime.homeUsage(name)
+                assertTrue(usage.totalBytes > 0 && usage.freeBytes in 1..usage.totalBytes && usage.usedBytes in 0..usage.totalBytes, "$usage")
+
                 runtime.delete(name, "/tmp/probe", recursive = true)
                 assertFailsWith<RegolithError.NotFound> { runtime.stat(name, "/tmp/probe") }
 

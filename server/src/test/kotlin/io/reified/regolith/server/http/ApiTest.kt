@@ -236,6 +236,42 @@ class ApiTest {
     }
 
     @Test
+    fun `a start that waits answers with the outcome and the output of a short command`() = apiTest { _, client ->
+        val sandbox = client.getOrCreate("one-trip")
+
+        val page = sandbox.startExec(ExecRequest(shell = "echo done; exit 4"), waitSeconds = 10)
+
+        assertTrue(page.complete)
+        assertEquals(ExecStatus.FINISHED, page.exec.status)
+        assertEquals(4, page.exec.outcome?.exitCode)
+        assertEquals(listOf("done\n"), page.frames.map { it.text })
+    }
+
+    @Test
+    fun `a start without a wait answers at once, with a page that is not complete`() = apiTest { _, client ->
+        val sandbox = client.getOrCreate("no-wait")
+
+        val page = sandbox.startExec(ExecRequest(shell = "sleep"), waitSeconds = 0)
+
+        assertFalse(page.complete)
+        assertEquals(ExecStatus.RUNNING, page.exec.status)
+        sandbox.exec(page.exec.id).cancel()
+    }
+
+    @Test
+    fun `the tail of the output starts at a frame near the end`() = apiTest { _, client ->
+        val sandbox = client.getOrCreate("tail")
+        val exec = sandbox.startExec(ExecRequest(shell = "echo first; bytes 40000; echo last"))
+        exec.await()
+
+        val tail = exec.readTail(bytes = 100)
+
+        assertEquals(listOf("last\n"), tail.frames.map { it.text })
+        assertTrue(tail.complete)
+        assertFailsWith<IllegalArgumentException> { exec.readTail(bytes = 0) }
+    }
+
+    @Test
     fun `output resumes from the end of any frame`() = apiTest { _, client ->
         val sandbox = client.getOrCreate("resume")
         val exec = sandbox.startExec(ExecRequest(shell = "echo a; echo b; echo c"))
@@ -373,7 +409,7 @@ class ApiTest {
         files.write("notes/today.txt", "remember the milk")
 
         assertEquals("remember the milk", files.readText("notes/today.txt"))
-        assertEquals(listOf("today.txt"), files.list("notes").map { it.name })
+        assertEquals(listOf("today.txt"), files.list("notes").entries.map { it.name })
         assertEquals(17, files.stat("/home/sandbox/notes/today.txt").size)
         files.delete("notes/today.txt")
         assertEquals(ErrorCodes.NOT_FOUND, assertFailsWith<RegolithException> { files.stat("notes/today.txt") }.code)
@@ -407,6 +443,63 @@ class ApiTest {
 
         assertEquals(ErrorCodes.INVALID_REQUEST, refused.code)
         assertEquals(400, refused.status)
+    }
+
+    @Test
+    fun `a part of a file is read from its offset`() = apiTest { _, client ->
+        val files = client.getOrCreate("ranges").files
+        files.write("notes/today.txt", "remember the milk")
+
+        assertEquals("the", files.readRange("notes/today.txt", offset = 9, length = 3).decodeToString())
+        assertEquals("milk", files.readRange("notes/today.txt", offset = 13).decodeToString())
+        assertEquals("", files.readRange("notes/today.txt", offset = 99).decodeToString())
+    }
+
+    // a fifo never ends and a device need not: anything but a file could hold a read, and its lease, forever.
+    @Test
+    fun `only a regular file is read`() = apiTest { server, client ->
+        val sandbox = client.getOrCreate("special")
+        sandbox.start()
+        server.runtime.specials += "/home/sandbox/pipe"
+
+        val refused = assertFailsWith<RegolithException> { sandbox.files.read("pipe") }
+
+        assertEquals(ErrorCodes.INVALID_REQUEST, refused.code)
+    }
+
+    @Test
+    fun `a directory goes out as an archive and comes back in as one`() = apiTest { _, client ->
+        val source = client.getOrCreate("archive-source").files
+        source.write("project/src/main.py", "print('hi')")
+        source.write("project/README.md", "# notes")
+        val target = client.getOrCreate("archive-target").files
+
+        target.writeArchive("copy", source.readArchive("project"))
+
+        assertEquals("print('hi')", target.readText("copy/src/main.py"))
+        assertEquals("# notes", target.readText("copy/README.md"))
+    }
+
+    @Test
+    fun `a listing says whether it holds everything, and the home says how full it is`() = apiTest { _, client ->
+        val files = client.getOrCreate("usage").files
+        files.write("notes/today.txt", "remember the milk")
+
+        assertFalse(files.list("notes").truncated)
+        val usage = files.usage()
+        assertEquals(17, usage.usedBytes)
+        assertEquals(usage.totalBytes - usage.usedBytes, usage.freeBytes)
+    }
+
+    @Test
+    fun `an environment variable of the server's own is refused`() = apiTest { _, client ->
+        val sandbox = client.getOrCreate("reserved")
+
+        val refused = assertFailsWith<RegolithException> {
+            sandbox.startExec(ExecRequest(shell = "sleep", env = mapOf("REGOLITH_EXEC_ID" to "0".repeat(32))))
+        }
+
+        assertEquals(ErrorCodes.INVALID_REQUEST, refused.code)
     }
 
     @Test

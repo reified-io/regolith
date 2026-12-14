@@ -96,12 +96,15 @@ object Metadata {
     private val labelKey = Regex("[a-z0-9][a-z0-9._/-]{0,62}")
     private const val MAX_ENV_ENTRIES = 128
     private const val MAX_VALUE_CHARS = 4096
+    private const val RESERVED_PREFIX = "REGOLITH_"
 
     fun requireEnv(env: Map<String, String>) {
         requireValid(env.size <= MAX_ENV_ENTRIES) { "At most $MAX_ENV_ENTRIES environment variables are allowed" }
 
         for ((key, value) in env) {
             requireValid(envKey.matches(key)) { "`$key` is not a valid environment variable name" }
+            // the server's own: an exec's marker among them, which a command that set its own would hide from a cancel.
+            requireValid(!key.startsWith(RESERVED_PREFIX)) { "`$key` is reserved: names starting with $RESERVED_PREFIX belong to the server" }
             requireValid(value.length <= MAX_VALUE_CHARS) { "The value of `$key` is longer than $MAX_VALUE_CHARS characters" }
             // a process argument cannot carry a NUL, so a value holding one could never reach the command.
             requireValid('\u0000' !in value) { "The value of `$key` must not contain NUL" }

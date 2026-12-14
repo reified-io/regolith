@@ -192,7 +192,9 @@ class HostIntegrationTest {
                 sessions.withLease(sandbox) {
                     sh("nohup sh -c 'while :; do :; done' >/dev/null 2>&1 &")
                 }
-                val guard = CpuGuard(sessions, runtime, Clock.System, limit = 3.seconds)
+                val guard = CpuGuard(sessions, runtime, Clock.System, limit = 3.seconds) { id, session, reason ->
+                    sessions.get(id) === session && !session.busy && sessions.stop(id, reason) != null
+                }
                 withTimeout(60.seconds) {
                     while (sessions.get(name) != null) {
                         guard.tick()
@@ -316,4 +318,18 @@ class HostIntegrationTest {
         val result = docker.run(listOf("build", "--quiet") + args, timeout = 30.minutes)
         check(result.ok) { "docker build failed: ${result.stderr}" }
     }
+}
+
+// the pool on its own, the way Sandboxes drives it under a sandbox's lock: this test owns every sandbox it names.
+private suspend fun <T> Sessions.withLease(sandbox: Sandbox, action: suspend (Sessions.Session) -> T): T =
+    lease(sandbox) { false }.use { action(it.session) }
+
+private suspend fun <T> Sessions.stopped(sandbox: SandboxId, reason: StopReason, block: suspend () -> T): T {
+    stop(sandbox, reason)
+
+    return block()
+}
+
+private suspend fun Sessions.stopAll(reason: StopReason) {
+    for (sandbox in snapshot().keys) stop(sandbox, reason)
 }

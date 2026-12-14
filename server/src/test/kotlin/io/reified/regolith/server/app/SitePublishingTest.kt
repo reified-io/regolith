@@ -58,7 +58,7 @@ class SitePublishingTest {
     fun `a snapshot too large for the pages role never leaves the sandbox`() = runBlocking {
         TestServer().use { server ->
             val publisher = FakePublisher(SiteLimits(maxFiles = 1, maxFileBytes = 4, maxSiteBytes = 8))
-            val sites = SitePublishing(server.sandboxes, server.sessions, server.runtime, server.config, publisher, server.clock)
+            val sites = SitePublishing(server.sandboxes, server.runtime, server.config, publisher, server.clock)
             val id = server.sandbox("small").id
             server.runtime.place(id, "/home/sandbox/dist/index.html", "far too long")
 
@@ -83,7 +83,7 @@ class SitePublishingTest {
                         server.runtime.place(sandbox, "/home/sandbox/dist/late.bin", "x".repeat(100))
                     }
             }
-            val sites = SitePublishing(server.sandboxes, server.sessions, runtime, server.config, publisher, server.clock)
+            val sites = SitePublishing(server.sandboxes, runtime, server.config, publisher, server.clock)
 
             assertFailsWith<RegolithError.TooLarge> { sites.publish(id, "dist", until = null) }
 
@@ -106,7 +106,7 @@ class SitePublishingTest {
     @Test
     fun `a server with no pages role says so instead of failing oddly`() = runBlocking<Unit> {
         TestServer().use { server ->
-            val sites = SitePublishing(server.sandboxes, server.sessions, server.runtime, server.config, publisher = null, server.clock)
+            val sites = SitePublishing(server.sandboxes, server.runtime, server.config, publisher = null, server.clock)
             val id = server.sandbox("lonely").id
             server.runtime.place(id, "/home/sandbox/dist/index.html", "hi")
 

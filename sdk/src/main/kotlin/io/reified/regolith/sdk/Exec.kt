@@ -50,6 +50,19 @@ public class Exec internal constructor(private val client: RegolithClient, sandb
         }
 
     /**
+     * The last page or so of output: from the earliest frame after which at most [bytes] of the log remain,
+     * where a failing command explains itself. Continue from [OutputPage.nextOffset] like any page.
+     */
+    public suspend fun readTail(bytes: Long, maxBytes: Int? = null): OutputPage {
+        require(bytes > 0) { "bytes must be positive" }
+
+        return client.call(HttpMethod.Get, "$path/output", OutputPage.serializer()) {
+            url.parameters.append("tailBytes", bytes.toString())
+            maxBytes?.let { url.parameters.append("maxBytes", it.toString()) }
+        }
+    }
+
+    /**
      * Output from [offset] until the exec ends, [budget] runs out or [maxChars] is reached, and the exec
      * as of the last page — everything needed to report a command that is still running and pick it up
      * again later, in one call.

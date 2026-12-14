@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
@@ -32,6 +33,11 @@ class HomeDisks(
 
     private val namespaceLabel = "${ContainerSpec.LABEL_PREFIX}.namespace=$namespace"
 
+    // the helper checks for room and then takes it under a lock of one home's volume, so homes made, grown or
+    // copied side by side would each see the same free space and together eat into the reserve. each therefore
+    // keeps back, beside the reserve, what the others are taking right now: stricter while they run, never looser.
+    private val allocating = AtomicLong()
+
     override suspend fun recover() {
         val mounts = volumes(ROLE_MOUNT)
         if (mounts.isNotEmpty()) docker.run(listOf("volume", "rm", "--force") + mounts)
@@ -47,7 +53,7 @@ class HomeDisks(
         docker.run(listOf("volume", "rm", "--force", home))
 
         createDisk(sandbox)
-        val device = helper(disk, "prepare", sizeMb.toString(), reserveMb.toString())
+        val device = allocating(sizeMb.toLong()) { reserve -> helper(disk, "prepare", sizeMb.toString(), reserve.toString()) }
         check(LOOP_DEVICE.matches(device)) { "The home disk helper returned `$device` instead of a loop device" }
         docker.run(
             listOf(
@@ -67,7 +73,9 @@ class HomeDisks(
     override suspend fun snapshot(sandbox: SandboxId, snapshot: SnapshotId): Long {
         val disk = diskVolume(sandbox)
         requireOwned(disk, ROLE_DISK)
-        val bytes = helper(disk, "snapshot", snapshot.value, reserveMb.toString(), timeout = COPY_TIMEOUT)
+        val bytes = allocating(sizeMb(sandbox)?.toLong() ?: 0) { reserve ->
+            helper(disk, "snapshot", snapshot.value, reserve.toString(), timeout = COPY_TIMEOUT)
+        }
 
         return checkNotNull(bytes.toLongOrNull()) { "The home disk helper returned `$bytes` instead of a size" }
     }
@@ -75,14 +83,16 @@ class HomeDisks(
     override suspend fun restore(sandbox: SandboxId, snapshot: SnapshotId) {
         val disk = diskVolume(sandbox)
         requireOwned(disk, ROLE_DISK)
-        helper(disk, "restore", snapshot.value, reserveMb.toString(), timeout = COPY_TIMEOUT)
+        allocating(sizeMb(sandbox)?.toLong() ?: 0) { reserve -> helper(disk, "restore", snapshot.value, reserve.toString(), timeout = COPY_TIMEOUT) }
     }
 
     override suspend fun clone(source: SandboxId, snapshot: SnapshotId, target: SandboxId) {
         val from = diskVolume(source)
         requireOwned(from, ROLE_DISK)
         createDisk(target)
-        helper(diskVolume(target), "clone", snapshot.value, reserveMb.toString(), source = from, timeout = COPY_TIMEOUT)
+        allocating(sizeMb(source)?.toLong() ?: 0) { reserve ->
+            helper(diskVolume(target), "clone", snapshot.value, reserve.toString(), source = from, timeout = COPY_TIMEOUT)
+        }
     }
 
     override suspend fun deleteSnapshot(sandbox: SandboxId, snapshot: SnapshotId) {
@@ -152,6 +162,17 @@ class HomeDisks(
         }
 
         return result.requireOk("Home disk helper ${args.first()} on $disk").text.trim()
+    }
+
+    /** Runs a helper that takes up to [mb] of host space, with the reserve it must keep counting what others take now. */
+    private suspend fun <T> allocating(mb: Long, block: suspend (reserveMb: Long) -> T): T {
+        val others = allocating.getAndAdd(mb)
+
+        try {
+            return block(reserveMb + others)
+        } finally {
+            allocating.addAndGet(-mb)
+        }
     }
 
     private suspend fun exists(volume: String): Boolean = docker.run(listOf("volume", "inspect", volume)).ok

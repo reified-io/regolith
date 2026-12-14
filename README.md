@@ -26,6 +26,8 @@ cannot confine.
 - **Sandboxes that remember.** Name one after a user, and its files are still there next time.
 - **Snapshots of a home.** Copy it before a risky step, then put it back or start another from it.
 - **Commands you can reconnect to.** Output stays on the server, so a dropped client just resumes.
+- **One round trip for a short command.** Its output and how it ended come back with the start.
+- **Files in and out at any size.** A file, a part of a large one, or a whole tree as an archive.
 - **A network boundary that checks itself.** No way to the host or your LAN, in any mode.
 - **Names, not only addresses.** Let a sandbox reach `pypi.org` and no other name, DNS included.
 - **Cleans up after itself.** Idle sessions stop, and sandboxes nobody uses are deleted.

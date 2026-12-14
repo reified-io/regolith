@@ -140,7 +140,9 @@ class ContainerSpecTest {
     fun `a path is always an argument, never part of a script`() {
         val path = "/home/sandbox/\$(reboot); ls"
         assertEquals(path, spec.write(name, path, ".tmp").takeLast(2).first())
-        assertEquals(path, spec.read(name, path).last())
+        // dd takes the path inside one argument of its own, still never through a shell.
+        val read = spec.read(name, path)
+        assertTrue("if=$path" in read && "/bin/sh" !in read, read.toString())
         assertEquals(path, spec.delete(name, path, recursive = true, directory = true).last())
     }
 }

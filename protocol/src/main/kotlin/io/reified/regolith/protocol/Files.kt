@@ -30,8 +30,18 @@ public data class FileEntry(
     val mode: Int,
 )
 
+/** The entries of one directory, by name. [truncated] means it holds more than a listing returns. */
 @Serializable
 public data class DirectoryListing(
     val path: String,
     val entries: List<FileEntry>,
+    val truncated: Boolean,
+)
+
+/** How full a sandbox's home is, in bytes, as its filesystem counts them. [freeBytes] is what the sandbox can still write. */
+@Serializable
+public data class HomeUsage(
+    val totalBytes: Long,
+    val usedBytes: Long,
+    val freeBytes: Long,
 )

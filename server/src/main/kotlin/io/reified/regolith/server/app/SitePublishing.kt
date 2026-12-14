@@ -13,6 +13,7 @@ import io.reified.regolith.server.ports.SiteLimits
 import io.reified.regolith.server.ports.SitePublisher
 import io.reified.regolith.server.ports.TreeFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.nio.file.Path
 import java.util.UUID
@@ -39,7 +40,6 @@ data class ServedSite(val published: PublishedSite, val until: Instant)
  */
 class SitePublishing(
     private val sandboxes: Sandboxes,
-    private val sessions: Sessions,
     private val runtime: SandboxRuntime,
     private val config: ServerConfig,
     private val publisher: SitePublisher?,
@@ -67,7 +67,7 @@ class SitePublishing(
         val now = clock.now()
         until?.let { requireTerm(it, now) }
 
-        val sandbox = takenDownIfOver(sandboxes.markUsed(id), now)
+        val sandbox = takenDownIfOver(sandboxes.withSandbox(id) { sandbox }, now)
         val current = sandbox.site
         val label = current?.label ?: sandboxes.unusedSiteLabel()
         val renewed = now + config.defaults.siteTerm
@@ -75,7 +75,7 @@ class SitePublishing(
         val snapshot = snapshotDir()
 
         try {
-            sessions.withLease(sandbox) {
+            sandboxes.withLease(id) {
                 val files = runtime.tree(id, directory, limits.maxFiles + 1)
                 checkLimits(files, limits, directory)
                 // bounded again as it arrives: the listing was a moment ago, and the sandbox keeps writing.
@@ -83,11 +83,25 @@ class SitePublishing(
             }
             val published = pages.publish(label.value, snapshot)
             // recorded only once the release is live, so a failed first publish leaves no label behind.
-            if (current != site) sandboxes.site(id, site)
+            record(id, site)
             log.info { "Site published: sandbox=[$id] site=[$label] release=[${published.release}] files=[${published.files}] until=[${site.until}]" }
             ServedSite(published, site.until)
         } finally {
             withContext(Dispatchers.IO) { snapshot.toFile().deleteRecursively() }
+        }
+    }
+
+    /**
+     * Records a site that has just gone live. A sandbox deleted while its files were on the way took down
+     * whatever its record named by then, which may not have been this release, so the site is taken down here.
+     */
+    private suspend fun record(id: SandboxId, site: Site) {
+        try {
+            sandboxes.recordSite(id, site)
+        } catch (e: RegolithError.NotFound) {
+            withContext(NonCancellable) { configured().unpublish(site.label.value) }
+            log.info { "Site taken down, its sandbox was deleted while it was published: sandbox=[$id] site=[${site.label}]" }
+            throw e
         }
     }
 
@@ -105,7 +119,7 @@ class SitePublishing(
         requireTerm(until, now)
         val site = liveSite(id, now)
         val published = pages.published(site.label.value) ?: notPublished(id)
-        sandboxes.site(id, site.copy(until = until))
+        sandboxes.recordSite(id, site.copy(until = until))
         log.info { "Site term moved: sandbox=[$id] site=[${site.label}] from=[${site.until}] to=[$until]" }
         ServedSite(published, until)
     }
@@ -115,7 +129,7 @@ class SitePublishing(
         val pages = configured()
         val site = sandboxes.require(id).site ?: notPublished(id)
         pages.unpublish(site.label.value)
-        sandboxes.site(id, null)
+        sandboxes.recordSite(id, null)
         log.info { "Site taken down: sandbox=[$id] site=[${site.label}]" }
     }
 
@@ -124,7 +138,14 @@ class SitePublishing(
      * since the term may have been moved since the sweep read it.
      */
     suspend fun expire(id: SandboxId) {
-        locks.withLock(id) { sandboxes.find(id)?.let { takenDownIfOver(it, clock.now()) } }
+        locks.withLock(id) {
+            val sandbox = sandboxes.find(id) ?: return@withLock
+            try {
+                takenDownIfOver(sandbox, clock.now())
+            } catch (_: RegolithError.NotFound) {
+                // deleted meanwhile, and the delete took its site down.
+            }
+        }
     }
 
     private suspend fun takenDownIfOver(sandbox: Sandbox, now: Instant): Sandbox {
@@ -133,7 +154,7 @@ class SitePublishing(
         configured().unpublish(site.label.value)
         log.info { "Site past its term taken down: sandbox=[${sandbox.id}] site=[${site.label}] until=[${site.until}]" }
 
-        return sandboxes.site(sandbox.id, null)
+        return sandboxes.recordSite(sandbox.id, null)
     }
 
     private fun liveSite(id: SandboxId, now: Instant): Site = sandboxes.require(id).liveSite(now) ?: notPublished(id)

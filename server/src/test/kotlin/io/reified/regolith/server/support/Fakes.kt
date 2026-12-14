@@ -10,9 +10,11 @@ import io.reified.regolith.server.domain.Resources
 import io.reified.regolith.server.domain.Sandbox
 import io.reified.regolith.server.domain.SandboxId
 import io.reified.regolith.server.domain.SnapshotId
+import io.reified.regolith.server.ports.ByteRange
 import io.reified.regolith.server.ports.ExecSpec
 import io.reified.regolith.server.ports.HomeMount
 import io.reified.regolith.server.ports.HomeStore
+import io.reified.regolith.server.ports.HomeUsage
 import io.reified.regolith.server.ports.LimitEvents
 import io.reified.regolith.server.ports.PublishedSite
 import io.reified.regolith.server.ports.SiteLimits
@@ -40,6 +42,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
@@ -73,6 +76,9 @@ class FakeRuntime : SandboxRuntime {
     /** Paths the sandbox user may not read, whatever put them there. */
     val unreadable: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+    /** Paths that are neither files nor directories, such as a fifo a command left behind. */
+    val specials: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     /** Sessions whose container exited under them, the way `pkill sleep` inside one ends it. */
     val exited: MutableSet<SandboxId> = ConcurrentHashMap.newKeySet()
 
@@ -95,7 +101,12 @@ class FakeRuntime : SandboxRuntime {
         pulled += image
     }
 
+    /** When set, holds every session start at its beginning until the test opens it. */
+    @Volatile
+    var startGate: Gate? = null
+
     override suspend fun startSession(sandbox: Sandbox, home: HomeMount, image: String): SessionHandle {
+        startGate?.pass()
         exited -= sandbox.id
         unreachable -= sandbox.id
         sessions += sandbox.id
@@ -118,7 +129,11 @@ class FakeRuntime : SandboxRuntime {
         attached -= sandbox
     }
 
+    /** Sessions whose container cannot be removed, the way a daemon that times out leaves one. */
+    val unstoppable: MutableSet<SandboxId> = ConcurrentHashMap.newKeySet()
+
     override suspend fun stopSession(sandbox: SandboxId) {
+        check(sandbox !in unstoppable) { "Stopping session $sandbox failed (exit 1): timed out" }
         sessions -= sandbox
         attached -= sandbox
         processes.values.filter { it.first == sandbox }.forEach { it.second.kill(137) }
@@ -192,7 +207,8 @@ class FakeRuntime : SandboxRuntime {
     /** What a session holds at [path], or null. */
     fun content(sandbox: SandboxId, path: String): String? = files["$sandbox:$path"]?.decodeToString()
 
-    override suspend fun stat(sandbox: SandboxId, path: String): FileEntry {
+    override suspend fun stat(sandbox: SandboxId, path: String, follow: Boolean): FileEntry {
+        if (path in specials) return entry(path, ByteArray(0)).copy(type = EntryType.OTHER, size = 0)
         val bytes = files["$sandbox:$path"]
         val isDirectory = files.keys.any { it.startsWith("$sandbox:${path.trimEnd('/')}/") }
         if (bytes == null && !isDirectory) throw RegolithError.NotFound("`$path` does not exist")
@@ -214,8 +230,35 @@ class FakeRuntime : SandboxRuntime {
         return path !in unreadable
     }
 
-    override suspend fun read(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long) {
-        sink.write(files["$sandbox:$path"] ?: throw RegolithError.NotFound("`$path` does not exist"))
+    override suspend fun read(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long, range: ByteRange?) {
+        val bytes = files["$sandbox:$path"] ?: throw RegolithError.NotFound("`$path` does not exist")
+        val from = minOf(range?.offset ?: 0, bytes.size.toLong()).toInt()
+        val to = range?.length?.let { minOf(from + it, bytes.size.toLong()).toInt() } ?: bytes.size
+        sink.write(bytes, from, to - from)
+    }
+
+    /** An archive in a format of this fake's own: one line per file, its relative path and its bytes in base64. */
+    override suspend fun readArchive(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long) {
+        val lines = tree(sandbox, path, Int.MAX_VALUE).joinToString("") { file ->
+            val bytes = files.getValue("$sandbox:${path.trimEnd('/')}/${file.path}")
+            "${file.path}\t${Base64.getEncoder().encodeToString(bytes)}\n"
+        }
+        sink.write(lines.toByteArray())
+    }
+
+    override suspend fun writeArchive(sandbox: SandboxId, path: String, source: InputStream, maxBytes: Long) {
+        val bytes = runInterruptible { source.readAllBytes() }
+        if (bytes.size > maxBytes) throw RegolithError.TooLarge("A transfer is limited to $maxBytes bytes")
+        for (line in bytes.decodeToString().lines().filter { it.isNotBlank() }) {
+            val (relative, content) = line.split('\t')
+            files["$sandbox:${path.trimEnd('/')}/$relative"] = Base64.getDecoder().decode(content)
+        }
+    }
+
+    override suspend fun homeUsage(sandbox: SandboxId): HomeUsage {
+        val used = files.filterKeys { it.startsWith("$sandbox:") }.values.sumOf { it.size.toLong() }
+
+        return HomeUsage(HOME_BYTES, used, HOME_BYTES - used)
     }
 
     override suspend fun write(sandbox: SandboxId, path: String, source: InputStream, maxBytes: Long): FileEntry {
@@ -247,6 +290,10 @@ class FakeRuntime : SandboxRuntime {
             Files.createDirectories(target.parent)
             Files.write(target, files.getValue("$sandbox:${path.trimEnd('/')}/${file.path}"))
         }
+    }
+
+    companion object {
+        const val HOME_BYTES = 1024L * 1024 * 1024
     }
 
     private fun entry(path: String, bytes: ByteArray?) = FileEntry(
@@ -398,7 +445,12 @@ class FakePublisher(private val limits: SiteLimits = SiteLimits(100, 1024 * 1024
 
     override suspend fun limits(): SiteLimits = limits
 
+    /** When set, holds every publish at its beginning until the test opens it. */
+    @Volatile
+    var publishGate: Gate? = null
+
     override suspend fun publish(site: String, snapshot: Path): PublishedSite {
+        publishGate?.pass()
         val files = Files.walk(snapshot).use { paths ->
             paths.filter { it.isRegularFile() }.toList()
                 .associate { it.relativeTo(snapshot).joinToString("/") to it.readText() }
@@ -467,7 +519,12 @@ class FakeHomes(var freeBytes: Long = Long.MAX_VALUE) : HomeStore {
     /** Homes whose disk cannot be taken apart, as a volume the daemon still holds a mount of. */
     val stuck: MutableSet<SandboxId> = ConcurrentHashMap.newKeySet()
 
+    /** When set, holds every home destroy at its beginning until the test opens it. */
+    @Volatile
+    var destroyGate: Gate? = null
+
     override suspend fun destroy(sandbox: SandboxId) {
+        destroyGate?.pass()
         check(sandbox !in stuck) { "The home disk volume of $sandbox is still in use" }
         destroyed += sandbox
         disks.remove(sandbox)
@@ -531,12 +588,39 @@ class FakeEnforcer : NetworkEnforcer {
 
     override suspend fun verifyAndRepair(): Boolean = holds
 
+    override suspend fun reviveProxy() = Unit
+
+    /** When set, changing the policy of a running session fails the way a helper that cannot run makes it. */
+    @Volatile
+    var applyFails = false
+
+    /** When set, holds every policy change at its beginning until the test opens it. */
+    @Volatile
+    var applyGate: Gate? = null
+
     override suspend fun apply(sandbox: SandboxId, address: String, policy: NetworkPolicy.Attached) {
+        applyGate?.pass()
+        check(!applyFails) { "The firewall helper failed" }
         applied[sandbox] = policy
     }
 
     override suspend fun release(sandbox: SandboxId) {
         applied.remove(sandbox)
+    }
+}
+
+/** A point a fake stops at: [reached] says something got there, and nothing passes until [open]. */
+class Gate {
+    val reached = CompletableDeferred<Unit>()
+    private val opened = CompletableDeferred<Unit>()
+
+    suspend fun pass() {
+        reached.complete(Unit)
+        opened.await()
+    }
+
+    fun open() {
+        opened.complete(Unit)
     }
 }
 

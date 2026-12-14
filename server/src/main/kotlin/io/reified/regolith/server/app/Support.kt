@@ -13,13 +13,24 @@ import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration
 
-/** One mutex per key, for serializing work on a single sandbox without blocking the others. */
+/**
+ * One mutex per key, for serializing work on one key without blocking the others. A key's mutex exists
+ * only while someone holds or waits for it, so keys that come and go, like aliases, leave nothing behind.
+ */
 class KeyedLocks<K : Any> {
-    private val locks = ConcurrentHashMap<K, Mutex>()
+    private class Held(val mutex: Mutex = Mutex(), var users: Int = 0)
 
-    suspend inline fun <T> withLock(key: K, action: () -> T): T = mutex(key).withLock(action = action)
+    private val held = HashMap<K, Held>()
 
-    fun mutex(key: K): Mutex = locks.computeIfAbsent(key) { Mutex() }
+    suspend fun <T> withLock(key: K, action: suspend () -> T): T {
+        val entry = synchronized(held) { held.getOrPut(key) { Held() }.also { it.users++ } }
+
+        try {
+            return entry.mutex.withLock { action() }
+        } finally {
+            synchronized(held) { if (--entry.users == 0) held.remove(key) }
+        }
+    }
 }
 
 /** Named checks behind `GET /v1/health`, and the gate that refuses work while one is failing. */

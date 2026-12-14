@@ -155,8 +155,9 @@ public data class OutputFrame(
 )
 
 /**
- * One page of `GET .../output`. [complete] means the exec has finished and every frame up to
- * [nextOffset] has been delivered: nothing more will ever appear.
+ * One page of an exec's output: what `GET .../output` returns, and what `POST .../execs` answers with,
+ * the first page of a command it has just started. [complete] means the exec has finished and every
+ * frame up to [nextOffset] has been delivered: nothing more will ever appear.
  *
  * [exec] is the exec as the server saw it while it built this page, so a client that follows a
  * command sees its status, its outcome and its exit code without asking again between pages.

@@ -72,6 +72,33 @@ object OutputLog {
         return frames
     }
 
+    /**
+     * The earliest frame boundary from which at most [maxBytes] of the log remain before [limit], so a reader
+     * can start near the end, where a failing command explains itself. When even the last frame is larger,
+     * it is where that frame starts. Only frame headers are read on the way.
+     */
+    fun tailStart(file: Path, limit: Long, maxBytes: Long): Long {
+        var last = 0L
+        RandomAccessFile(file.toFile(), "r").use { raf ->
+            var position = 0L
+            val header = ByteArray(HEADER_BYTES)
+            while (position < limit) {
+                // boundaries come in order, so the first that leaves little enough behind it is the answer.
+                if (limit - position <= maxBytes) return position
+                last = position
+                raf.seek(position)
+                raf.readFully(header)
+                val length = ByteBuffer.wrap(header, 2, 4).int
+                if (header[0] != MAGIC || FrameKind.of(header[1]) == null || length !in 0..MAX_PAYLOAD) {
+                    throw RegolithError.Invalid("The recorded output is damaged at offset $position")
+                }
+                position += HEADER_BYTES + length
+            }
+        }
+
+        return last
+    }
+
     /** Offset just past the last complete frame, for a log whose writer died mid-frame. */
     fun validEnd(file: Path): Long {
         if (!file.toFile().exists()) return 0

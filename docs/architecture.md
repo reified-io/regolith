@@ -67,8 +67,14 @@ that redirect to it move. When the server goes, its stdin ends, and so does the 
 
 ## Sandboxes and sessions
 
-`Sandboxes` is the registry: records in memory, persisted on every change, one lock per sandbox.
-`Sessions` owns running containers, at most one per sandbox and `REGOLITH_MAX_SESSIONS` in total.
+`Sandboxes` is the registry and the owner of each sandbox: its record in memory, persisted on every
+change, and one lock. Everything that reads a record and then acts on it does both under that lock —
+starting a session, changing a policy, taking a snapshot, deleting — so a session always starts from
+the record as it is now, never from a copy taken before a change. `Sessions` is the pool of running
+containers, at most one per sandbox and `REGOLITH_MAX_SESSIONS` in total; it keeps no lock of its own
+per sandbox and is driven by `Sandboxes`, under the sandbox's lock. Work that runs long — a command, a
+file transfer, a publish upload — takes a lease while holding the lock and keeps only the lease, so it
+never keeps the sandbox from being stopped.
 
 **Three names, none of them the same thing.** The `SandboxId` is the server's, and everything is
 addressed by it: the API path, the container, the volume, the record. The `Alias` is the caller's own
@@ -77,11 +83,12 @@ sandbox again without a table of its own. The `SiteLabel` is public, made at ran
 first publishes and kept with its record, so an address gives away neither the other two nor each
 other. Keeping them apart is why none of them can leak into somewhere it does not belong.
 
-Starting a session:
+Starting a session, under the sandbox's lock:
 
 1. Check the health gates.
 2. Resolve the sandbox's image against the catalog.
-3. If the pool is full, reclaim an idle session.
+3. Take a slot. If none is free, reclaim the longest idle session of a sandbox whose lock is free now:
+   a held lock is skipped, never waited for, because its holder may itself be waiting for a slot.
 4. Open the home.
 5. Start the container on that image with an idle entrypoint, attached to the sandbox network. A
    `none` session is detached again here, before anything runs in it: Docker never connects a
@@ -89,7 +96,12 @@ Starting a session:
 6. Apply the network policy to its address.
 7. Publish the session.
 
-Nothing of the caller's can run before step 6. Commands only arrive through a lease on a published
+Starts of different sandboxes run side by side; the slot is given back when the session ends, or when
+its start fails. A session leaves the pool only once its container is gone: one whose container could
+not be removed stays, marked as ending, holding its slot and leasing nothing, and the lifecycle sweep
+tries the stop again every tick. A container the server forgot would run on with nothing watching it.
+Homes made, grown or copied side by side each keep back, beside the host reserve, the space the others
+are taking at that moment, since the helper checks for room and takes it under one home's lock only. Nothing of the caller's can run before step 6. Commands only arrive through a lease on a published
 session, and until its policy is applied the container's address matches no policy and reaches
 nothing. If the policy cannot be applied, the container is removed and the request fails.
 
@@ -108,16 +120,29 @@ background process started by a finished command holds no lease, and ends with i
 
 **Changing the policy of a running session.** To `none`, the policy is released and the session
 detached. From `none`, the session is attached and the policy applied to its new address. Otherwise
-the policy is replaced in place.
+the policy is replaced in place. The record is the policy asked for: when the running session cannot
+be given it, the session is stopped with `policy_failed` rather than left on the one it had, and the
+next session starts under the new one or does not start.
 
 **Snapshots.** A snapshot, a restore and a new sandbox's home made from a snapshot all work on a
-home that nothing has open. `Sessions.stopped` ends the sandbox's session and holds the lock a new
-one would take until the copy is done, so a command sent meanwhile waits rather than attaching the
-home under the copy; the sandbox's own lock keeps the snapshot it names from being deleted under it.
+home that nothing has open. The sandbox's session is ended and its lock held until the copy is done,
+so a command sent meanwhile waits rather than attaching the home under the copy; the source sandbox's
+lock keeps the snapshot a new sandbox is made from from being deleted under it.
+
+**Deleting.** A delete takes two steps, so the commands of the session it ends can record how they
+ended. Under the lock, the sandbox stops admitting work — anything that arrives after is `not_found` —
+and its session ends. Once the leases of that session are closed, the site, the home and the records
+go, under the lock again, and the site last. Once begun, a delete runs to its end whatever cancels its
+caller; one that fails gives the sandbox back, its home read as released if it was already destroyed.
+A second delete waits for the first. A publish still under way when its sandbox goes finds it gone
+when it comes to record the site, and takes down what it just put up. Retention deletes the same way, deciding again
+under the lock whether the sandbox is still due: a use that came in since the sweep looked keeps it.
 The record lists the snapshots; the copies themselves live in the home's disk volume, and a home
 that goes takes them with it.
 
-**Guards.** Two loops stop sessions from outside the request flow:
+**Guards.** Two loops stop sessions from outside the request flow. Each stop names the session it
+was decided about and is checked again under the sandbox's lock, so a session started or used since
+is never the one that ends:
 
 - The lifecycle sweep ends idle and expired sessions.
 - The **CPU guard** reads each session's cgroup counter every 30 seconds and adds up only the CPU
@@ -125,7 +150,8 @@ that goes takes them with it.
   the last one. A command's own work never counts, but a process it left running does. Past
   `REGOLITH_UNATTENDED_CPU_SECONDS`, the session is stopped if it is still idle.
 
-Every stop records its reason, which `SandboxInfo.lastSessionEnd` reports.
+Every stop records its reason, which `SandboxInfo.lastSessionEnd` reports. A session holds the reason
+it is ending from before its container goes, and a command that dies with it reports that reason.
 
 ## Execs
 
@@ -137,9 +163,19 @@ start ──▶ lease session ──▶ docker exec ──▶ pumps: stdout, std
             drain window ──▶ detach ──▶ finish log ──▶ record outcome ──▶ release lease
 ```
 
-- **Outcome precedence.** An interrupt reason set before a session is stopped wins, then a cancel,
+- **Outcome precedence.** The reason a session was ending when the command ended wins, then a cancel,
   then the timeout, then the exit code. So a stopped session records `interrupted: stopped`, not the
-  137 its killed processes report.
+  137 its killed processes report; a command whose own cancel or timeout had to end the session keeps
+  saying `canceled` or `timed_out`.
+- **Always finished.** Whatever goes wrong while a command is followed, it is let go of, its log is
+  finished after its pumps' last frame, and its lease closed. An outcome that cannot be written is kept
+  in memory and answered from there, so the exec never reads as running again; on disk the record stays
+  unfinished and is closed as `server_restarted` at the next start. A command that cannot start leaves
+  neither a record nor a log behind. An exec that cannot be followed never keeps its
+  session busy.
+- **Threads.** Each command's two output pumps block a thread each for its whole life. They run on a
+  dispatcher of their own, sized for the most commands the server allows, so no number of quiet
+  commands takes the threads every docker call and record write needs.
 - **Exit causes.** When a command starts, the session's `memory.events` and `pids.events` counters
   are read in the background; when it exits non-zero, they are read again. A grown `oom_kill` count
   makes the outcome `exited: oom_killed`, otherwise a grown `max` count makes it `pids_limited`. The
@@ -151,7 +187,8 @@ start ──▶ lease session ──▶ docker exec ──▶ pumps: stdout, std
   marker.
 - **Drain window.** A detached child inherits the output pipes and can hold them open forever. After
   the command itself ends, output gets two seconds to drain; then the local client is detached and
-  the log finished.
+  the log finished. A log that cannot be written any more does not stop the reading: the rest of the
+  pipe is drained and dropped, so the command never stalls on it.
 - **Idempotency.** A start with a known key returns the existing exec. Keys are kept with the exec
   record, so they last as long as the record.
 - **Retention.** The last 50 finished execs per sandbox are kept, records and logs.
@@ -172,6 +209,8 @@ One file per exec, holding a sequence of frames:
   offset that does not start a frame.
 - Readers read only up to the end the writer has published, never to the file's length, which may
   include a frame still being written.
+- A reader can start near the end: the earliest frame after which a given number of bytes remain is
+  found by walking the frame headers alone.
 - The log is capped. Output fills it from the start until only the tail budget remains; after that
   the newest bytes are kept in memory, and on finish the writer appends a gap frame with the dropped
   count, then that tail. A failing command explains itself at the end, so the end is never what gets
@@ -191,7 +230,8 @@ sandboxes/<id>/execs/<exec>.log
 
 Each record is the domain model wrapped with a schema number. There are no migrations: changing a
 persisted domain type raises `FileStateStore.SCHEMA`, and a server refuses records of another
-schema. Writes go to a temporary file and are renamed into place.
+schema. Writes go to a temporary file that is synced, renamed into place, and followed by a sync of
+the directory, so a crash leaves the old record or the new one and never an empty file.
 
 ## Startup and shutdown
 
@@ -211,7 +251,7 @@ Startup runs its preconditions before the API listens, and any failure exits:
    a throwaway probe.
 8. Check host storage.
 
-Then four loops run in the background:
+Then five loops run in the background:
 
 | Loop | Every | Does |
 |---|---|---|
@@ -219,6 +259,7 @@ Then four loops run in the background:
 | Storage guard | 10 s | Fails the `storage` health check, and with it new sessions, while free space is below the reserve; an upload lands in a home, which takes no host space |
 | CPU guard | 30 s | Stops sessions that burn CPU with nothing of their own running, and idle sessions it could not read on two ticks running |
 | Network guard | 5 min | Re-reads the firewall and repairs drift in place, starting the egress proxy again if it went; a floor it cannot repair is installed again from the start |
+| Egress watch | 10 s | Starts the egress proxy again when it has exited while a session's policy names domains; those sessions reach nothing by name until it is back. A start that fails is not tried again for a minute |
 
 Once, alongside them, the server pulls every image in its catalog. A session start would pull what
 it needs anyway, but it holds the session capacity while it does, so after an upgrade that changed

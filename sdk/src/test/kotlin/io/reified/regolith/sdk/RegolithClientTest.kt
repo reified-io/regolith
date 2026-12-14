@@ -8,6 +8,8 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import io.reified.regolith.protocol.ErrorCodes
+import io.reified.regolith.protocol.ExecRequest
+import io.reified.regolith.protocol.IDEMPOTENCY_KEY_HEADER
 import kotlinx.coroutines.runBlocking
 import java.net.ConnectException
 import java.nio.channels.UnresolvedAddressException
@@ -15,6 +17,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.seconds
 
@@ -27,6 +30,12 @@ private const val INFO =
         """"limits":{"images":[],"maxCpus":2.0,"maxMemoryMb":4096,"maxHomeMb":16384,"maxSessionSeconds":86400,""" +
         """"maxRetainDays":90,"maxSiteDays":365,"maxExecTimeoutSeconds":3600,"maxFileBytes":1,"maxOutputBytes":1,"maxLabels":32,""" +
         """"unattendedCpuSeconds":600}}"""
+
+private const val EXEC = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+
+private const val STARTED =
+    """{"frames":[],"nextOffset":0,"complete":false,"exec":{"id":"$EXEC","status":"running",""" +
+        """"startedAt":"2026-12-14T12:00:00Z","outputEnd":0,"outputTruncated":false,"stdinOpen":false}}"""
 
 class RegolithClientTest {
     @Test
@@ -80,6 +89,43 @@ class RegolithClientTest {
                     assertFalse("10.0.0.4" in unanswered.message.orEmpty(), unanswered.message)
                 }
             }
+        }
+    }
+
+    @Test
+    fun `a read and a start are sent again after no answer, a start with the same key every time`() = runBlocking {
+        val keys = mutableListOf<String?>()
+        var infoCalls = 0
+        val engine = MockEngine { request ->
+            when {
+                request.url.encodedPath == "/v1/info" && infoCalls++ == 0 -> throw ConnectException("Connection refused")
+                request.url.encodedPath == "/v1/info" -> respond(INFO, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+                else -> {
+                    keys += request.headers[IDEMPOTENCY_KEY_HEADER]
+                    if (keys.size < 3) throw ConnectException("Connection refused")
+                    respond(STARTED, HttpStatusCode.Created, headersOf(HttpHeaders.ContentType, "application/json"))
+                }
+            }
+        }
+
+        RegolithClient("http://localhost", "test-token", HttpClient(engine)).use { client ->
+            assertEquals("test", client.info().version)
+            val exec = client.sandbox(SANDBOX).startExec(ExecRequest(shell = "make"))
+
+            assertEquals(EXEC, exec.id)
+            assertEquals(3, keys.size)
+            assertEquals(1, keys.toSet().size, "the retries carried different keys: $keys")
+            assertNotNull(keys.first())
+        }
+    }
+
+    @Test
+    fun `a call that is not safe to repeat is sent once`() = runBlocking {
+        var calls = 0
+        RegolithClient("http://localhost", "test-token", HttpClient(MockEngine { calls++; throw ConnectException("Connection refused") })).use { client ->
+            assertFailsWith<RegolithConnectionException> { client.sandbox(SANDBOX).delete() }
+
+            assertEquals(1, calls)
         }
     }
 

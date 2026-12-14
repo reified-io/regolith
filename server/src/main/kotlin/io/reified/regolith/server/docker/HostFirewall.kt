@@ -43,6 +43,7 @@ class HostFirewall(
     private var fingerprint: String? = null
     private var egress: EgressProcess? = null
     private val egressName = "$namespace-egress"
+    private var reviveAfter = 0L
 
     override suspend fun install(network: SandboxNetwork) = mutex.withLock {
         this.network = network
@@ -77,6 +78,23 @@ class HostFirewall(
         } catch (e: Exception) {
             log.error(e) { "Reinstalling the firewall failed" }
             false
+        }
+    }
+
+    // rendering the rules again starts the proxy, so it is done only while a policy needs one, and not again
+    // for a while after a start that failed: each try holds the firewall, and every session start, for its wait.
+    override suspend fun reviveProxy() = mutex.withLock {
+        if (network == null || egress?.alive == true || System.nanoTime() < reviveAfter) return@withLock
+        if (policies.values.none { (_, policy) -> (policy as? NetworkPolicy.Allowlist)?.proxied == true }) return@withLock
+
+        try {
+            applyLocked()
+            log.warn { "The egress proxy was gone and is running again" }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            reviveAfter = System.nanoTime() + REVIVE_BACKOFF_NANOS
+            log.error(e) { "The egress proxy could not be started again; sessions that name domains reach nothing by name" }
         }
     }
 
@@ -261,6 +279,7 @@ class HostFirewall(
     private companion object {
         val log = KotlinLogging.logger {}
         const val CONTROL_PORT = 49531
+        const val REVIVE_BACKOFF_NANOS = 60L * 1_000_000_000
         const val CONTROL_ATTEMPTS = 50
         val LAN_PORTS = listOf(443, 80, 53)
 

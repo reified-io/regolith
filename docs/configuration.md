@@ -139,7 +139,7 @@ the server holds no registry credentials of its own.
 |---|---|---|
 | `REGOLITH_EXEC_TIMEOUT_SECONDS` / `REGOLITH_MAX_EXEC_TIMEOUT_SECONDS` | `120` / `3600` | Command timeout |
 | `REGOLITH_MAX_EXECS_PER_SANDBOX` | `8` | Commands running at once in one sandbox |
-| `REGOLITH_MAX_FILE_MB` | `64` | Largest file read or written through the API |
+| `REGOLITH_MAX_FILE_MB` | `64` | Largest transfer through the API: a file read or written, a part of one, an archive going out or coming in |
 | `REGOLITH_MAX_OUTPUT_MB` | `8` | Output kept per exec; beyond it, the middle is dropped |
 
 ## Publishing

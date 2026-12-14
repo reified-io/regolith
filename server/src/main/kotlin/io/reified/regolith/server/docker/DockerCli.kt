@@ -38,15 +38,18 @@ class DockerCli(private val binary: String) {
     ): Result =
         withContext(Dispatchers.IO) {
             val process = start(args, stdin = input != null)
-            if (input != null) launch { process.outputStream.use { it.write(input) } }
-            val out = async { drain(process.inputStream, maxStdout) }
-            val err = async { drain(process.errorStream, MAX_STDERR) }
-            val exited = withTimeoutOrNull(timeout) { process.onExit().await() }
-            if (exited == null) {
-                process.destroyForcibly()
-                throw RegolithError.Unavailable("docker ${args.firstOrNull()} did not finish within $timeout")
+
+            // a call that is canceled or times out takes the client down with it, or it would run on unseen.
+            try {
+                if (input != null) launch { process.outputStream.use { it.write(input) } }
+                val out = async { drain(process.inputStream, maxStdout) }
+                val err = async { drain(process.errorStream, MAX_STDERR) }
+                withTimeoutOrNull(timeout) { process.onExit().await() }
+                    ?: throw RegolithError.Unavailable("docker ${args.firstOrNull()} did not finish within $timeout")
+                Result(process.exitValue(), out.await(), err.await().decodeToString().trim())
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
             }
-            Result(process.exitValue(), out.await(), err.await().decodeToString().trim())
         }
 
     /** Starts docker and hands the streams to the caller; with [stdin] unset the child reads nothing. */
@@ -57,24 +60,28 @@ class DockerCli(private val binary: String) {
         return builder.start()
     }
 
-    private fun drain(stream: InputStream, max: Int): ByteArray {
-        val kept = ByteArrayOutputStream()
-        val buffer = ByteArray(16 * 1024)
-        stream.use {
-            while (true) {
-                val count = it.read(buffer)
-                if (count < 0) break
-                val room = max - kept.size()
-                if (room > 0) kept.write(buffer, 0, minOf(room, count))
+    companion object {
+        private const val DEFAULT_MAX_STDOUT = 4 * 1024 * 1024
+        private const val MAX_STDERR = 16 * 1024
+
+        /**
+         * Reads [stream] to its end and keeps the first [max] bytes. The rest is read and dropped rather than
+         * left in the pipe: a reader that stops early can stall the process writing to it.
+         */
+        fun drain(stream: InputStream, max: Int): ByteArray {
+            val kept = ByteArrayOutputStream()
+            val buffer = ByteArray(16 * 1024)
+            stream.use {
+                while (true) {
+                    val count = it.read(buffer)
+                    if (count < 0) break
+                    val room = max - kept.size()
+                    if (room > 0) kept.write(buffer, 0, minOf(room, count))
+                }
             }
+
+            return kept.toByteArray()
         }
-
-        return kept.toByteArray()
-    }
-
-    private companion object {
-        const val DEFAULT_MAX_STDOUT = 4 * 1024 * 1024
-        const val MAX_STDERR = 16 * 1024
     }
 }
 

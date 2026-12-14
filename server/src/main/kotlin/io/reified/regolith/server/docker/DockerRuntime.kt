@@ -10,7 +10,9 @@ import io.reified.regolith.server.domain.Sandbox
 import io.reified.regolith.server.domain.SandboxId
 import io.reified.regolith.server.domain.SandboxLayout
 import io.reified.regolith.server.domain.requireValid
+import io.reified.regolith.server.ports.ByteRange
 import io.reified.regolith.server.ports.ExecSpec
+import io.reified.regolith.server.ports.HomeUsage
 import io.reified.regolith.server.ports.HomeMount
 import io.reified.regolith.server.ports.LimitEvents
 import io.reified.regolith.server.ports.RunningProcess
@@ -20,7 +22,9 @@ import io.reified.regolith.server.ports.SessionHandle
 import io.reified.regolith.server.ports.Signal
 import io.reified.regolith.server.ports.SnapshotBounds
 import io.reified.regolith.server.ports.TreeFile
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.future.await
@@ -89,7 +93,7 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
                 SessionHandle(container, address(sandbox.id))
             }
         } catch (e: Exception) {
-            docker.run(listOf("rm", "--force", container))
+            withContext(NonCancellable) { docker.run(listOf("rm", "--force", container)) }
             throw e
         }
     }
@@ -150,8 +154,8 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
         docker.run(spec.signal(sandbox, exec, signal)).requireOk("Signaling exec $exec")
     }
 
-    override suspend fun stat(sandbox: SandboxId, path: String): FileEntry {
-        val result = docker.run(spec.stat(sandbox, path))
+    override suspend fun stat(sandbox: SandboxId, path: String, follow: Boolean): FileEntry {
+        val result = docker.run(spec.stat(sandbox, path, follow))
         failOn(result, path)
         val fields = result.text.split(Char(0))
         check(fields.size >= 4) { "Unexpected stat output for $path" }
@@ -193,65 +197,116 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
         return result.ok
     }
 
-    override suspend fun read(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long) = withContext(Dispatchers.IO) {
-        val process = docker.start(spec.read(sandbox, path), stdin = false)
-        coroutineScope {
-            val stderr = async(Dispatchers.IO) { quietly { process.errorStream.readNBytes(MAX_STDERR).toString(StandardCharsets.UTF_8) } }
-            var total = 0L
-            process.inputStream.use { input ->
-                val buffer = ByteArray(COPY_CHUNK)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    total += count
-                    if (total > maxBytes) {
-                        process.destroyForcibly()
-                        throw RegolithError.TooLarge("`$path` grew past $maxBytes bytes while it was read")
-                    }
-                    sink.write(buffer, 0, count)
-                }
-            }
-            val code = process.onExit().await().exitValue()
-            if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
-        }
-    }
+    override suspend fun read(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long, range: ByteRange?) =
+        streamOut(spec.read(sandbox, path, range), path, sink, maxBytes) { "`$path` grew past $maxBytes bytes while it was read" }
+
+    override suspend fun readArchive(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long) =
+        streamOut(spec.archiveOut(sandbox, path), path, sink, maxBytes) { "An archive of `$path` is larger than $maxBytes bytes" }
 
     override suspend fun write(sandbox: SandboxId, path: String, source: InputStream, maxBytes: Long): FileEntry {
         requireValid(path.trimEnd('/') != SandboxLayout.HOME && path.trimEnd('/').isNotEmpty()) { "`$path` cannot be replaced" }
         val temporaryName = ".regolith-upload-${UUID.randomUUID()}"
-        withContext(Dispatchers.IO) {
-            val process = docker.start(spec.write(sandbox, path, temporaryName), stdin = true)
-            coroutineScope {
-                val stderr = async(Dispatchers.IO) { quietly { process.errorStream.readNBytes(MAX_STDERR).toString(StandardCharsets.UTF_8) } }
-                val drainStdout = async(Dispatchers.IO) { quietly { process.inputStream.use { it.readAllBytes() }.size.toString() } }
-                val delivered = try {
-                    copyBody(source, process.outputStream, maxBytes)
-                } catch (e: Exception) {
-                    // a body that failed or ran past its limit: nothing renames the temporary file, so it goes.
-                    process.destroyForcibly()
-                    runCatching { process.outputStream.close() }
-                    removeUpload(sandbox, path, temporaryName)
-                    throw e
-                }
-                runCatching { process.outputStream.close() }
-                val code = process.onExit().await().exitValue()
-                drainStdout.await()
-                // a writer that stopped taking the body, a full disk most often, explains itself in its exit.
-                if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
-                if (!delivered) {
-                    removeUpload(sandbox, path, temporaryName)
-                    error("The writer of $path exited before the body ended")
-                }
-            }
 
-            val moved = docker.run(spec.move(sandbox, path, temporaryName))
-            if (!moved.ok) {
-                removeUpload(sandbox, path, temporaryName)
-                failOn(moved, path)
-            }
+        try {
+            streamIn(spec.write(sandbox, path, temporaryName), path, source, maxBytes)
+        } catch (e: Exception) {
+            // nothing renames the temporary file of a body that failed or ran past its limit, so it goes.
+            withContext(NonCancellable) { removeUpload(sandbox, path, temporaryName) }
+            throw e
+        }
+
+        val moved = docker.run(spec.move(sandbox, path, temporaryName))
+        if (!moved.ok) {
+            removeUpload(sandbox, path, temporaryName)
+            failOn(moved, path)
         }
 
         return stat(sandbox, path)
+    }
+
+    override suspend fun writeArchive(sandbox: SandboxId, path: String, source: InputStream, maxBytes: Long) =
+        streamIn(spec.archiveIn(sandbox, path), path, source, maxBytes)
+
+    override suspend fun homeUsage(sandbox: SandboxId): HomeUsage {
+        val result = docker.run(spec.homeUsage(sandbox))
+        failOn(result, SandboxLayout.HOME)
+        // block size, blocks, free blocks, blocks free to an unprivileged user.
+        val fields = result.text.trim().split(' ').map { it.toLong() }
+        check(fields.size == 4) { "Unexpected statfs output: ${result.text}" }
+        val blockSize = fields[0]
+        val blocks = fields[1]
+
+        return HomeUsage(totalBytes = blocks * blockSize, usedBytes = (blocks - fields[2]) * blockSize, freeBytes = fields[3] * blockSize)
+    }
+
+    /**
+     * Runs a helper that writes to its stdout and copies that into [sink], stopping it the moment more than
+     * [maxBytes] arrive. The helper never outlives the call: a client that goes away, a read past the bound
+     * and a cancel all end it.
+     */
+    private suspend fun streamOut(args: List<String>, path: String, sink: OutputStream, maxBytes: Long, tooLarge: () -> String) =
+        withContext(streams) {
+            val process = docker.start(args, stdin = false)
+
+            try {
+                supervised(process) {
+                    val stderr = async(drains) { quietly { DockerCli.drain(process.errorStream, MAX_STDERR).toString(StandardCharsets.UTF_8) } }
+                    var total = 0L
+                    process.inputStream.use { input ->
+                        val buffer = ByteArray(COPY_CHUNK)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            if (total > maxBytes) throw RegolithError.TooLarge(tooLarge())
+                            sink.write(buffer, 0, count)
+                        }
+                    }
+                    val code = process.onExit().await().exitValue()
+                    if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
+                }
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
+            }
+        }
+
+    /**
+     * Runs a helper that reads its stdin and feeds it [source], refusing a body past [maxBytes]. A helper that
+     * exits before the body ends explains why in its exit; one that exits cleanly anyway took less than it
+     * was sent, which is a failure too.
+     */
+    private suspend fun streamIn(args: List<String>, path: String, source: InputStream, maxBytes: Long) = withContext(streams) {
+        val process = docker.start(args, stdin = true)
+
+        try {
+            supervised(process) {
+                val stderr = async(drains) { quietly { DockerCli.drain(process.errorStream, MAX_STDERR).toString(StandardCharsets.UTF_8) } }
+                val stdout = async(drains) { quietly { DockerCli.drain(process.inputStream, 0).size.toString() } }
+                val delivered = copyBody(source, process.outputStream, maxBytes)
+                val code = process.onExit().await().exitValue()
+                stdout.await()
+                // a writer that stopped taking the body, a full disk most often, explains itself in its exit.
+                if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
+                check(delivered) { "The writer of $path exited before the body ended" }
+            }
+        } finally {
+            if (process.isAlive) process.destroyForcibly()
+            runCatching { process.outputStream.close() }
+        }
+    }
+
+    /**
+     * Runs [body] beside the drains of [process]. A body that fails, or is canceled, ends the process before
+     * the scope waits for its children: the drains block on the process's pipes and end only with it.
+     */
+    private suspend fun <T> supervised(process: Process, body: suspend CoroutineScope.() -> T): T = coroutineScope {
+        var finished = false
+
+        try {
+            body().also { finished = true }
+        } finally {
+            if (!finished) process.destroyForcibly()
+        }
     }
 
     /** Copies [source] into a writer's stdin and closes it; false when the writer stopped taking it first. */
@@ -263,7 +318,7 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
             val count = source.read(buffer)
             if (count < 0) break
             total += count
-            if (total > maxBytes) throw RegolithError.TooLarge("Files are limited to $maxBytes bytes")
+            if (total > maxBytes) throw RegolithError.TooLarge("A transfer is limited to $maxBytes bytes")
             if (!writerTakes { stdin.write(buffer, 0, count) }) return false
         }
 
@@ -295,25 +350,27 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
         }
     }
 
-    override suspend fun copyOut(sandbox: SandboxId, path: String, destination: Path, bounds: SnapshotBounds) = withContext(Dispatchers.IO) {
+    override suspend fun copyOut(sandbox: SandboxId, path: String, destination: Path, bounds: SnapshotBounds) = withContext(streams) {
         destination.createDirectories()
         val process = docker.start(spec.copyOut(sandbox, path), stdin = false)
-        coroutineScope {
-            val stderr = async(Dispatchers.IO) { quietly { process.errorStream.readNBytes(MAX_STDERR).toString(StandardCharsets.UTF_8) } }
-            val ended = try {
-                process.inputStream.use { TarSnapshot.unpack(it, destination, bounds) }
-                true
-            } catch (e: EOFException) {
-                // the writer stopped before the end of the archive: its exit explains why, below.
-                log.debug(e) { "Snapshot of $path ended early" }
-                false
-            } catch (e: Exception) {
-                process.destroyForcibly()
-                throw e
+
+        try {
+            supervised(process) {
+                val stderr = async(drains) { quietly { DockerCli.drain(process.errorStream, MAX_STDERR).toString(StandardCharsets.UTF_8) } }
+                val ended = try {
+                    process.inputStream.use { TarSnapshot.unpack(it, destination, bounds) }
+                    true
+                } catch (e: EOFException) {
+                    // the writer stopped before the end of the archive: its exit explains why, below.
+                    log.debug(e) { "Snapshot of $path ended early" }
+                    false
+                }
+                val code = process.onExit().await().exitValue()
+                if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
+                check(ended) { "The snapshot of $path ended before its archive did" }
             }
-            val code = process.onExit().await().exitValue()
-            if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
-            check(ended) { "The snapshot of $path ended before its archive did" }
+        } finally {
+            if (process.isAlive) process.destroyForcibly()
         }
     }
 
@@ -340,7 +397,10 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
             "Directory not empty" in reason -> RegolithError.Conflict("`$path` is not empty; delete it recursively")
             // gnu tar's words for a tree written under it: the snapshot is not one moment, so it is refused.
             "changed as we read it" in reason || "removed before we read it" in reason ->
-                RegolithError.Conflict("`$path` changed while it was being copied; publish again once the build has finished")
+                RegolithError.Conflict("`$path` changed while it was being copied; try again once nothing is writing to it")
+            // an archive a caller sent that tar cannot read is the caller's to fix, not the server's failure.
+            "does not look like a tar archive" in reason || "Unexpected EOF in archive" in reason || "Error is not recoverable" in reason ->
+                RegolithError.Invalid("The archive could not be unpacked: ${reason.lineSequence().first()}")
             "cannot overwrite directory" in reason -> RegolithError.Invalid("`$path` is a directory")
             "No space left on device" in reason || "Disk quota exceeded" in reason ->
                 RegolithError.InsufficientStorage("The disk that holds `$path` is full; delete files to make room")
@@ -389,6 +449,15 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
 
     private companion object {
         val log = KotlinLogging.logger {}
+
+        // a transfer blocks a thread for as long as it streams; on a view of their own, many slow ones never
+        // take the threads that every docker call runs on. views of the io dispatcher grow past its own limit.
+        val streams = Dispatchers.IO.limitedParallelism(MAX_STREAMS)
+        const val MAX_STREAMS = 256
+
+        // the drains a transfer waits on run apart from it: on the same view, transfers holding every thread
+        // would wait forever on drains that never get one.
+        val drains = Dispatchers.IO.limitedParallelism(MAX_STREAMS * 2)
 
         /** A pull runs in the background, so it may take as long as a large image needs. */
         val PULL_TIMEOUT = 20.minutes

@@ -19,13 +19,15 @@ import kotlin.time.Instant
  * lease. So every live session's cgroup counter is read on each tick, and only the CPU spent over an
  * interval with no activity at all — no lease at the tick, no lease taken or released since the last one —
  * counts as unattended. A command's own cost is never counted: it was asked for, and its timeout bounds it.
- * Once a session's unattended total passes the limit, it is stopped if it is still idle.
+ * Once a session's unattended total passes the limit, it is stopped if it is still idle: [stopIfIdle] stops
+ * the session it names only while that is still the sandbox's session and holds no lease.
  */
 class CpuGuard(
     private val sessions: Sessions,
     private val runtime: SandboxRuntime,
     private val clock: Clock,
     private val limit: Duration,
+    private val stopIfIdle: suspend (SandboxId, Sessions.Session, StopReason) -> Boolean,
 ) {
 
     private data class Burn(val session: Instant, val micros: Long, val measuredAt: Instant, val unattended: Duration)
@@ -60,7 +62,7 @@ class CpuGuard(
                 else -> previous.unattended + (micros - previous.micros).microseconds
             }
             burns[id] = Burn(session.startedAt, micros, now, unattended)
-            if (unattended > limit && sessions.stopIfIdle(id, StopReason.CPU_LIMIT)) {
+            if (unattended > limit && stopIfIdle(id, session, StopReason.CPU_LIMIT)) {
                 burns.remove(id)
                 log.warn { "Session stopped for unattended cpu: sandbox=[$id] unattended=[$unattended] limit=[$limit]" }
             }
@@ -77,7 +79,7 @@ class CpuGuard(
         misses[id] = session.startedAt to previous + 1
         if (previous + 1 < UNREADABLE_TICKS || !running(id)) return
 
-        if (sessions.stopIfIdle(id, StopReason.UNRESPONSIVE)) {
+        if (stopIfIdle(id, session, StopReason.UNRESPONSIVE)) {
             misses.remove(id)
             log.warn { "Session stopped, unreadable while idle: sandbox=[$id]" }
         }

@@ -26,17 +26,20 @@ wraps it.
 | `POST` | `/v1/sandboxes/{id}/snapshots/{snapshot}/restore` | Put a snapshot back in place of the home |
 | `DELETE` | `/v1/sandboxes/{id}/snapshots/{snapshot}` | Delete a snapshot |
 | **[Execs](#execs)** | | |
-| `POST` | `/v1/sandboxes/{id}/execs` | Start a command |
+| `POST` | `/v1/sandboxes/{id}/execs` | Start a command, optionally waiting for its output |
 | `GET` | `/v1/sandboxes/{id}/execs` | Recent commands |
 | `GET` | `/v1/sandboxes/{id}/execs/{exec}` | One command, optionally waiting for it to finish |
-| `GET` | `/v1/sandboxes/{id}/execs/{exec}/output` | Its output, from any offset |
+| `GET` | `/v1/sandboxes/{id}/execs/{exec}/output` | Its output, from any offset or near the end |
 | `POST` | `/v1/sandboxes/{id}/execs/{exec}/stdin` | Write to its stdin |
 | `POST` | `/v1/sandboxes/{id}/execs/{exec}/cancel` | Stop it |
 | **[Files](#files)** | | |
-| `GET` | `/v1/sandboxes/{id}/files/content` | Read a file |
+| `GET` | `/v1/sandboxes/{id}/files/content` | Read a file, or a part of one |
 | `PUT` | `/v1/sandboxes/{id}/files/content` | Write a file atomically |
+| `GET` | `/v1/sandboxes/{id}/files/archive` | A directory as a tar archive |
+| `PUT` | `/v1/sandboxes/{id}/files/archive` | Unpack a tar archive into a directory |
 | `GET` | `/v1/sandboxes/{id}/files/entries` | List a directory |
 | `GET` | `/v1/sandboxes/{id}/files/stat` | Describe one path |
+| `GET` | `/v1/sandboxes/{id}/files/usage` | How full the home is |
 | `DELETE` | `/v1/sandboxes/{id}/files` | Delete a file or a directory |
 | **[Publishing](#publishing)** | | |
 | `POST` | `/v1/sandboxes/{id}/site` | Publish a directory to the web |
@@ -53,18 +56,16 @@ With the server's address in `$URL` and its token in `$TOKEN`:
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"alias": "user-23"}' "$URL/v1/sandboxes"
 
-# everything else is addressed by the id that answer carries
+# everything else is addressed by the id that answer carries; a short command answers with its
+# output and how it ended
 curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"shell": "uname -a"}' "$URL/v1/sandboxes/<id>/execs"
+  -d '{"shell": "uname -a"}' "$URL/v1/sandboxes/<id>/execs?waitSeconds=30"
 
-# read what it printed, waiting up to 30 seconds for output
-curl -H "Authorization: Bearer $TOKEN" "$URL/v1/sandboxes/<id>/execs/<exec>/output?waitSeconds=30"
-
-# and how it ended
-curl -H "Authorization: Bearer $TOKEN" "$URL/v1/sandboxes/<id>/execs/<exec>?waitSeconds=30"
+# a longer one is read on from the nextOffset that answer gave, waiting up to 30 seconds for more
+curl -H "Authorization: Bearer $TOKEN" "$URL/v1/sandboxes/<id>/execs/<exec>/output?offset=<next>&waitSeconds=30"
 ```
 
-Starting a command never waits for it. Its output stays on the server, so it can be read again, from
+A command outlives any wait for it. Its output stays on the server, so it can be read again, from
 any point, by a client that was not even connected when it ran.
 
 ## Requests and responses
@@ -137,7 +138,7 @@ hard-coding them.
 ```json
 {
   "version": "0.8.1",
-  "protocol": 5,
+  "protocol": 6,
   "defaults": {
     "image": "ghcr.io/reified-io/regolith-sandbox:0.8.1",
     "resources": {"cpus": 1.0, "memoryMb": 1024, "homeMb": 4096},
@@ -233,8 +234,8 @@ The body may be empty; whatever it leaves out takes the default from `GET /v1/in
   retention then takes only its home.
 - `env` applies to every command. Everything in the sandbox can read it, so it is no place for
   secrets. The server adds `REGOLITH_MEMORY_MB`, `REGOLITH_CPUS` and `REGOLITH_HOME_MB`, since `free`
-  and `nproc` inside a container report the whole machine rather than the sandbox's own share; an
-  `env` of your own with those names wins.
+  and `nproc` inside a container report the whole machine rather than the sandbox's own share. Names
+  starting with `REGOLITH_` are the server's, and an `env` that sets one is `invalid_request`.
 - `labels` are yours to choose; `GET /v1/sandboxes` filters by them.
 
 The response is a `SandboxInfo`:
@@ -347,8 +348,11 @@ refused, and moving one here leaves that sandbox with no alias to be found by.
 ```
 
 A network policy applies to the running session immediately — install dependencies with `public`,
-then switch to `none` before running untrusted code. Everything else applies from the next session,
-so pinning a sandbox that is running takes hold once its session ends; `stop` makes that now.
+then switch to `none` before running untrusted code. If the running session cannot be given the new
+policy, it is stopped rather than left on the old one, and `lastSessionEnd.reason` says
+`policy_failed`; the change itself is kept, and the next session starts under it. Everything else
+applies from the next session, so pinning a sandbox that is running takes hold once its session ends;
+`stop` makes that now.
 
 `resources` take the same bounds as on creation. CPUs and memory may go up or down. The home only
 grows, and the floor is the home itself: a `homeMb` below the size it has is `invalid_request`. The
@@ -364,7 +368,11 @@ ends the session and interrupts its commands; the home stays. Both return `Sandb
 ### `DELETE /v1/sandboxes/{id}`
 
 Deletes the sandbox, its home, its exec records and the site it published, and answers `204`. There
-is no undo, and the site's address is never handed out again.
+is no undo, and the site's address is never handed out again. From the moment a delete begins the
+sandbox takes no new work: a command or a file operation that arrives meanwhile is `not_found`, and a
+publish that was under way is taken down again when it finishes. A second delete meanwhile answers
+once the first is done. A delete that fails leaves the sandbox usable, its alias kept unless another
+sandbox took it in the meantime.
 
 ## Network policy
 
@@ -476,7 +484,8 @@ and its output is recorded on the server whatever the client does.
 
 ### `POST /v1/sandboxes/{id}/execs`
 
-Starts a command and returns at once, with `201` and an `ExecInfo`. Give either `shell` or `argv`:
+Starts a command and answers `201` with its first page of output — the same `OutputPage` that
+[`GET .../output`](#get-v1sandboxesidexecsexecoutput) returns. Give either `shell` or `argv`:
 
 ```json
 {"shell": "npm test", "cwd": "app", "env": {"CI": "1"}, "timeoutSeconds": 600}
@@ -488,10 +497,14 @@ Starts a command and returns at once, with `201` and an `ExecInfo`. Give either 
 - A relative `cwd` resolves against the home, which is also the default.
 - `timeoutSeconds` defaults to `execTimeoutSeconds` from `GET /v1/info`.
 - Without `stdin: true` the command reads empty input, so it cannot hang waiting for it.
+- `env` names may not start with `REGOLITH_`, which belong to the server.
 - An `Idempotency-Key: <1–128 characters>` header makes the start safe to retry: a repeat with the
   same key returns the exec the first attempt started instead of running the command again.
+- `?waitSeconds=` (up to 30) holds the answer until the command finishes or the wait ends. Without it
+  the page answers at once and usually holds no frames yet. A short command is then one request:
+  `complete` is `true`, and `exec.outcome` says how it ended.
 
-The response is an `ExecInfo`:
+Read on from `nextOffset` while `complete` is `false`. The exec in the page is an `ExecInfo`:
 
 ```json
 {
@@ -550,6 +563,10 @@ ends.
 Recorded output, from `offset` (default 0). Output is kept on the server whatever the client does,
 so a client that lost its connection resumes from the last offset it saw. It comes in two forms.
 
+`tailBytes` instead of `offset` starts near the end: at the earliest frame after which at most that many
+bytes of the log remain, or at the last frame when even that one is larger. A failing command explains
+itself at the end, and this reads it without the rest. Read on from `nextOffset` as from any page.
+
 **As JSON**, the default. `waitSeconds` (up to 30) holds the request until new output or the end
 arrives; without it the page holds what is recorded now, which may be nothing. `maxBytes` bounds the
 page's text, though a page always carries at least one frame when there is one, so a reader can move
@@ -588,7 +605,8 @@ id: 51
 data: {"id":"5b0c3b2e9f7d4c1a8e6f0a1b2c3d4e5f","status":"finished",...}
 ```
 
-Reconnecting with `Last-Event-ID` resumes after that event. A stream that cannot start — no such
+Reconnecting with `Last-Event-ID` resumes after that event, whatever `offset` or `tailBytes` the URL
+carries; on the first connection either one says where the stream starts. A stream that cannot start — no such
 exec, an id that is not the end of a frame — is refused with a problem document like any other
 request, never answered with an empty stream.
 
@@ -631,10 +649,13 @@ Paths are absolute or relative to the home. Like any other use, a file operation
 
 | Request | Does |
 |---|---|
-| `GET /v1/sandboxes/{id}/files/content?path=&maxBytes=` | The file's bytes, as `application/octet-stream` |
+| `GET /v1/sandboxes/{id}/files/content?path=&maxBytes=&offset=&length=` | The file's bytes, or `length` of them from `offset`, as `application/octet-stream` |
 | `PUT /v1/sandboxes/{id}/files/content?path=` | Replaces the file atomically with the body, creating parent directories; returns a `FileEntry` |
-| `GET /v1/sandboxes/{id}/files/entries?path=` | `{"path": ..., "entries": [FileEntry, ...]}` for a directory |
+| `GET /v1/sandboxes/{id}/files/archive?path=` | The directory as a tar archive written by the sandbox user, as `application/x-tar` |
+| `PUT /v1/sandboxes/{id}/files/archive?path=` | Unpacks the tar archive in the body into the directory, creating it; `204` |
+| `GET /v1/sandboxes/{id}/files/entries?path=` | `{"path": ..., "entries": [FileEntry, ...], "truncated": false}` for a directory |
 | `GET /v1/sandboxes/{id}/files/stat?path=` | One `FileEntry`; a symlink is described, not followed |
+| `GET /v1/sandboxes/{id}/files/usage` | `{"totalBytes": ..., "usedBytes": ..., "freeBytes": ...}` for the home |
 | `DELETE /v1/sandboxes/{id}/files?path=&recursive=true` | Deletes a file, an empty directory, or with `recursive` a whole tree; `204` |
 
 A `FileEntry`:
@@ -652,11 +673,23 @@ A `FileEntry`:
 
 `mode` is the permission bits as a decimal number: 420 is `0644`.
 
-Files are capped at `maxFileBytes`. A read may set a lower bound of its own with `maxBytes`: a file
-larger than that is refused with `payload_too_large` before any of it is sent, just as one past
-`maxFileBytes` is. A file that grows past the bound while it is sent ends the response early. A file
-the sandbox user cannot open is refused with `invalid_request` the same way, before the response
-starts. The home itself cannot be replaced or deleted — delete the sandbox for that.
+A listing returns at most 10,000 entries; `truncated` says the directory holds more.
+
+Every transfer is capped at `maxFileBytes`: a file, a part of one, and an archive either way. A read
+may set a lower bound of its own with `maxBytes`: a read that would return more than that is refused
+with `payload_too_large` before any of it is sent, just as one past `maxFileBytes` is — read a larger
+file in parts with `offset` and `length`. A file that grows past the bound while it is sent ends the
+response early, and so does an archive that grows past `maxFileBytes`. Only a regular file is read, or
+a symlink that leads to one: anything else, such as a fifo, is refused with `invalid_request`, and so is
+a file the sandbox user cannot open, before the response starts. The home itself cannot be replaced or
+deleted — delete the sandbox for that.
+
+An archive is unpacked by `tar` inside the session as the sandbox user, so it lands only where a
+command could write; members that climb out with `..` are skipped. An archive that fails part of the
+way leaves what it had unpacked by then.
+
+`freeBytes` in the home's usage is what the sandbox can still write, so a command that needs room can
+check first and delete files to make it.
 
 A write outside what the sandbox user can write — the root of a sandbox is read-only, so that is
 everything but the home and `/tmp` — is refused with `invalid_request`. A write lands only once its

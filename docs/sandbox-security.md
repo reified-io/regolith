@@ -57,14 +57,19 @@ the hardening flags.
   operator's configuration moves, and one that pinned an image stays on it.
 - **Files as the sandbox user.** File operations run inside the sandbox as the sandbox user and
   reach exactly what a command could, so a symlink pointing elsewhere gives nothing a command would
-  not already have. A snapshot for publishing is the same: `tar` run as the sandbox user, never the
-  daemon's `docker cp`, which reads as root. These helpers, and the ones that read the CPU counter
-  and signal a command, run with a `PATH` of the read-only root alone, so a program a sandbox leaves
-  in its home cannot stand in for one of them.
+  not already have. A snapshot for publishing, and an archive going out or coming in, is the same:
+  `tar` run as the sandbox user, never the daemon's `docker cp`, which reads as root. Only a regular
+  file is read, so a fifo a command leaves cannot hold a read, and its lease, open forever; the read
+  itself opens without blocking, so a fifo swapped in after the check ends it at once. These
+  helpers, and the ones that read the CPU counter and signal a command, run with a `PATH` of the
+  read-only root alone, so a program a sandbox leaves in its home cannot stand in for one of them.
+- **The server's environment names.** Environment variables a caller sets may not start with
+  `REGOLITH_`: those are the server's, among them the marker by which a cancel finds a command's
+  processes, which a command that set its own would hide.
 - **Bounded reads.** Every read of untrusted bytes is bounded while it happens: request bodies,
-  uploads, downloads, command output, helper output and the snapshot a publish copies out. A reader
-  past its cap kills the writer or keeps draining. It never simply stops reading, which can deadlock
-  the process writing.
+  uploads, downloads, archives, command output, helper output and the snapshot a publish copies out.
+  A reader past its cap kills the writer or keeps draining. It never simply stops reading, which can
+  deadlock the process writing.
 
 ## The network floor
 
@@ -87,7 +92,12 @@ On top of the floor, each sandbox has a mode:
 | `none` | The session is detached from every network. Its only interface is loopback, and the embedded resolver is gone with the network: nothing leaves, DNS included |
 
 A policy change applies to a running session at once. Every transition passes through a moment in
-which the session's address has no policy, and an address with no policy reaches nothing.
+which the session's address has no policy, and an address with no policy reaches nothing. A change
+that cannot be applied stops the session rather than leave it on the policy it had, and once the record
+holds it, a cancel of the request does not interrupt putting it on the session: the record holds
+what was asked for, and the next session starts under it or not at all. A session always starts from
+the sandbox's record as it is at that moment, under the sandbox's lock, so a change made while a
+command was on its way in is the one the session it starts runs under.
 
 ### How the host firewall works
 
@@ -129,10 +139,14 @@ with `--network host`, only `NET_ADMIN` and `NET_RAW`, a read-only root and no n
 - **Re-read on a schedule.** The network guard compares a fresh fingerprint — every rule of every
   namespace chain, and the position of every hook — with the one the last apply printed, and checks
   that the egress proxy still runs. Drift is repaired by applying again, and a proxy that went is
-  started again with the policy of every live session. A ruleset that cannot be restored stops every
-  session and is installed and proven again from the start, on the sandbox network made again if it
-  was removed; one that cannot be re-established either latches the `network` health check to
-  failing.
+  started again with the policy of every live session. Between those checks, a quicker one every ten
+  seconds starts a proxy that exited again, since the sessions that name domains reach nothing by name
+  without it. A ruleset that cannot be restored stops every session and is installed and proven again
+  from the start, on the sandbox network made again if it was removed; one that cannot be
+  re-established either latches the `network` health check to failing. The floor is put back only
+  once every session is stopped, those that were starting included, and a session whose container
+  would not go counts as running: the guard tries again at its next check rather than restore the
+  floor under it.
 
 ### Proof at startup
 

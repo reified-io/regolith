@@ -1,5 +1,6 @@
 package io.reified.regolith.sdk
 
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.header
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
@@ -18,9 +19,11 @@ import io.reified.regolith.protocol.ExecInfo
 import io.reified.regolith.protocol.ExecPage
 import io.reified.regolith.protocol.ExecRequest
 import io.reified.regolith.protocol.FileEntry
+import io.reified.regolith.protocol.HomeUsage
 import io.reified.regolith.protocol.IDEMPOTENCY_KEY_HEADER
 import io.reified.regolith.protocol.Ids
 import io.reified.regolith.protocol.OutputKind
+import io.reified.regolith.protocol.OutputPage
 import io.reified.regolith.protocol.PublishRequest
 import io.reified.regolith.protocol.PublishedSite
 import io.reified.regolith.protocol.SandboxInfo
@@ -29,6 +32,7 @@ import io.reified.regolith.protocol.SnapshotPage
 import io.reified.regolith.protocol.UpdateSandboxRequest
 import io.reified.regolith.protocol.UpdateSiteRequest
 import java.io.ByteArrayOutputStream
+import java.util.UUID
 import kotlin.time.Instant
 
 /** One sandbox on the server, addressed by the id the server gave it. */
@@ -56,16 +60,35 @@ public class Sandbox internal constructor(private val client: RegolithClient, pu
     public suspend fun stop(): SandboxInfo = client.call(HttpMethod.Post, "$path/stop", SandboxInfo.serializer())
 
     /**
-     * Starts a command and returns at once. With an [idempotencyKey], retrying after a lost response
-     * returns the exec the first attempt started instead of running the command twice.
+     * Starts a command and returns at once. Every start carries an idempotency key — [idempotencyKey], or one
+     * made here — so a start whose answer was lost is sent again and returns the exec the first attempt
+     * started instead of running the command twice. Pass your own key to keep that across processes. The
+     * server keeps a key as long as the exec's record, so a retry long after many newer commands ran in the
+     * sandbox may find it gone.
      */
-    public suspend fun startExec(request: ExecRequest, idempotencyKey: String? = null): Exec {
-        val info = client.call(HttpMethod.Post, "$path/execs", ExecInfo.serializer()) {
-            with(client) { jsonBody(ExecRequest.serializer(), request) }
-            idempotencyKey?.let { header(IDEMPOTENCY_KEY_HEADER, it) }
-        }
+    public suspend fun startExec(request: ExecRequest, idempotencyKey: String? = null): Exec =
+        Exec(client, path, begin(request, idempotencyKey, waitSeconds = 0).exec.id)
 
-        return Exec(client, path, info.id)
+    /**
+     * Starts a command, waits up to [waitSeconds] for it to finish, and returns its first page of output: a
+     * short command is done in one round trip. Read on from [OutputPage.nextOffset] with [exec] unless
+     * [OutputPage.complete] says there is nothing more.
+     */
+    public suspend fun startExec(request: ExecRequest, waitSeconds: Int, idempotencyKey: String? = null): OutputPage {
+        require(waitSeconds >= 0) { "waitSeconds must not be negative" }
+
+        return begin(request, idempotencyKey, waitSeconds)
+    }
+
+    private suspend fun begin(request: ExecRequest, idempotencyKey: String?, waitSeconds: Int): OutputPage {
+        val key = idempotencyKey ?: UUID.randomUUID().toString()
+        val timeout = waitSeconds * 1000L + RegolithClient.DEFAULT_TIMEOUT_MILLIS
+
+        return client.call(HttpMethod.Post, "$path/execs", OutputPage.serializer(), timeout, idempotent = true) {
+            with(client) { jsonBody(ExecRequest.serializer(), request) }
+            header(IDEMPOTENCY_KEY_HEADER, key)
+            if (waitSeconds > 0) url.parameters.append("waitSeconds", waitSeconds.toString())
+        }
     }
 
     /**
@@ -73,13 +96,11 @@ public class Sandbox internal constructor(private val client: RegolithClient, pu
      * of each stream; the rest is counted in [ExecResult.truncated] rather than held in memory.
      */
     public suspend fun run(request: ExecRequest, idempotencyKey: String? = null, maxOutputChars: Int = DEFAULT_MAX_OUTPUT_CHARS): ExecResult {
-        val exec = startExec(request, idempotencyKey)
         val stdout = BoundedText(maxOutputChars)
         val stderr = BoundedText(maxOutputChars)
         val combined = BoundedText(maxOutputChars)
         var serverTruncated = false
-        // the page that completes the exec carries it, so there is nothing left to ask for afterward.
-        val last = exec.pages(fromOffset = 0) { page ->
+        val collect: (OutputPage) -> Unit = { page ->
             page.frames.forEach { frame ->
                 when (frame.kind) {
                     OutputKind.STDOUT -> stdout.append(frame.text)
@@ -89,6 +110,10 @@ public class Sandbox internal constructor(private val client: RegolithClient, pu
                 if (frame.kind != OutputKind.GAP) combined.append(frame.text)
             }
         }
+        val first = startExec(request, RUN_WAIT_SECONDS, idempotencyKey)
+        collect(first)
+        // the page that completes the exec carries it, so there is nothing left to ask for afterward.
+        val last = if (first.complete) first else exec(first.exec.id).pages(first.nextOffset) { collect(it) }
 
         return ExecResult(
             info = last.exec,
@@ -184,6 +209,9 @@ public class Sandbox internal constructor(private val client: RegolithClient, pu
 
     public companion object {
         public const val DEFAULT_MAX_OUTPUT_CHARS: Int = 1_000_000
+
+        // how long a run's start waits on the server: most commands an agent runs end well within it.
+        private const val RUN_WAIT_SECONDS = 20
     }
 }
 
@@ -203,6 +231,20 @@ public class SandboxFiles internal constructor(private val client: RegolithClien
         return download(path, maxBytes)
     }
 
+    /**
+     * [length] bytes of the file from [offset], or the rest of it without [length]; for reading a large file
+     * in parts. The server refuses a part larger than its `maxFileBytes`.
+     */
+    public suspend fun readRange(path: String, offset: Long, length: Long? = null): ByteArray {
+        require(offset >= 0) { "offset must not be negative" }
+        require(length == null || length > 0) { "length must be positive" }
+
+        return download(path, maxBytes = length) {
+            url.parameters.append("offset", offset.toString())
+            length?.let { url.parameters.append("length", it.toString()) }
+        }
+    }
+
     public suspend fun readText(path: String): String = read(path).decodeToString()
 
     /** The file as UTF-8 text, from no more than [maxBytes] of it; see [read]. */
@@ -217,8 +259,33 @@ public class SandboxFiles internal constructor(private val client: RegolithClien
 
     public suspend fun write(path: String, text: String): FileEntry = write(path, text.encodeToByteArray())
 
-    public suspend fun list(path: String): List<FileEntry> =
-        client.call(HttpMethod.Get, "$sandboxPath/files/entries", DirectoryListing.serializer()) { url.parameters.append("path", path) }.entries
+    /** The entries of a directory; [DirectoryListing.truncated] says it holds more than were returned. */
+    public suspend fun list(path: String): DirectoryListing =
+        client.call(HttpMethod.Get, "$sandboxPath/files/entries", DirectoryListing.serializer()) { url.parameters.append("path", path) }
+
+    /** How full the home is. */
+    public suspend fun usage(): HomeUsage = client.call(HttpMethod.Get, "$sandboxPath/files/usage", HomeUsage.serializer())
+
+    /**
+     * A directory as a tar archive, written by the sandbox user, of at most the server's `maxFileBytes`;
+     * one larger is refused while it streams.
+     */
+    public suspend fun readArchive(path: String): ByteArray = client.stream(
+        HttpMethod.Get,
+        "$sandboxPath/files/archive",
+        configure = { url.parameters.append("path", path) },
+    ) { response -> response.bodyAsChannel().readAtMost(path, maxBytes = null) }
+
+    /**
+     * Unpacks a tar archive into a directory, creating it when it is missing; files already there with the
+     * same names are replaced. An archive that fails part of the way leaves what it had unpacked.
+     */
+    public suspend fun writeArchive(path: String, tar: ByteArray) {
+        client.send(HttpMethod.Put, "$sandboxPath/files/archive") {
+            url.parameters.append("path", path)
+            setBody(ByteArrayContent(tar, TAR))
+        }
+    }
 
     public suspend fun stat(path: String): FileEntry =
         client.call(HttpMethod.Get, "$sandboxPath/files/stat", FileEntry.serializer()) { url.parameters.append("path", path) }
@@ -230,12 +297,13 @@ public class SandboxFiles internal constructor(private val client: RegolithClien
         }
     }
 
-    private suspend fun download(path: String, maxBytes: Long?): ByteArray = client.stream(
+    private suspend fun download(path: String, maxBytes: Long?, configure: HttpRequestBuilder.() -> Unit = {}): ByteArray = client.stream(
         HttpMethod.Get,
         "$sandboxPath/files/content",
         configure = {
             url.parameters.append("path", path)
             maxBytes?.let { url.parameters.append("maxBytes", it.toString()) }
+            configure()
         },
     ) { response -> response.bodyAsChannel().readAtMost(path, maxBytes) }
 
@@ -259,6 +327,7 @@ public class SandboxFiles internal constructor(private val client: RegolithClien
 
     private companion object {
         const val CHUNK_BYTES = 64 * 1024
+        val TAR = ContentType("application", "x-tar")
     }
 }
 
