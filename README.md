@@ -90,7 +90,7 @@ From Kotlin:
 
 ```kotlin
 dependencies {
-    implementation("io.reified.regolith:sdk:0.8.1")
+    implementation("io.reified.regolith:sdk:0.9.0")
 }
 ```
 
