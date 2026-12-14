@@ -83,6 +83,9 @@ data class Manifest(val files: List<FileEntry>) {
     fun find(path: String): FileEntry? = byPath[path]
 }
 
-/** A release as it is recorded: the manifest, when it was made, and whether it was ever activated. */
+/**
+ * A release as it is recorded: the manifest, when it was made, and when it was last made the one visitors
+ * see. One never activated is an upload in progress, or one its publisher gave up on.
+ */
 @Serializable
-data class Release(val id: String, val site: String, val manifest: Manifest, val createdAt: Instant)
+data class Release(val id: String, val site: String, val manifest: Manifest, val createdAt: Instant, val activatedAt: Instant? = null)

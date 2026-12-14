@@ -63,53 +63,66 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
         val total = entries.sumOf { it.size }
         if (total > limits.maxSiteBytes) throw PagesError.TooLarge("A site holds at most ${limits.maxSiteBytes / MIB} MB, asked for ${total / MIB} MB")
 
-        if (currentRelease(site) == null && sitesOnDisk().size >= limits.maxSites) {
+        if (loadCurrent(site) == null && sitesOnDisk().size >= limits.maxSites) {
             throw PagesError.Conflict("This server holds its limit of ${limits.maxSites} sites")
         }
 
         val release = Release(ReleaseId.random().value, site.value, Manifest(entries), clock.now())
-        io {
-            releasesDir(site).createDirectories()
-            write(releaseFile(site, release.id), Release.serializer(), release)
+        // the manifest is written and the blobs looked up under the lock a sweep holds throughout: a blob
+        // reported present is then named by a manifest the next sweep reads, so it is never swept from under it.
+        blobs.withLock {
+            io {
+                releasesDir(site).createDirectories()
+                write(releaseFile(site, release.id), Release.serializer(), release)
+            }
+            ReleaseStarted(release.id, entries.map { it.hash }.distinct().filterNot { io { blobPath(it).exists() } })
         }
-        ReleaseStarted(release.id, entries.map { it.hash }.distinct().filterNot { io { blobPath(it).exists() } })
     }
 
     /**
      * Stores one blob, verifying its hash while it is written and refusing anything past the file cap.
      * The bytes are hashed as they arrive, so a caller cannot have a file stored under another's name.
      */
-    suspend fun putBlob(hash: String, input: InputStream): Unit = io {
-        val digest = MessageDigest.getInstance("SHA-256")
+    suspend fun putBlob(hash: String, input: InputStream) {
         val target = blobPath(hash(hash))
 
-        if (target.exists()) {
-            input.close()
-            return@io
+        if (io { target.exists() }) {
+            io { input.close() }
+            return
         }
 
-        target.parent.createDirectories()
-        val temporary = createTempFile(target.parent, INCOMING, ".part")
-        var size = 0L
+        val temporary = io {
+            target.parent.createDirectories()
+            createTempFile(target.parent, INCOMING, ".part")
+        }
 
         try {
-            Files.newOutputStream(temporary).use { out ->
-                val buffer = ByteArray(CHUNK)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    size += read
-                    if (size > limits.maxFileBytes) throw PagesError.TooLarge("A file is at most ${limits.maxFileBytes / MIB} MB")
-                    digest.update(buffer, 0, read)
-                    out.write(buffer, 0, read)
-                }
-            }
-            val written = digest.digest().toHexString()
-            if (written != hash) throw PagesError.Invalid("The uploaded bytes hash to $written, not $hash")
-            temporary.moveTo(target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            io { receive(hash, input, temporary) }
+            // in place under the sweep's lock, so a sweep never reads the manifests before this blob arrives
+            // and deletes it after.
+            blobs.withLock { io { temporary.moveTo(target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) } }
         } finally {
-            temporary.deleteIfExists()
+            io { temporary.deleteIfExists() }
         }
+    }
+
+    private fun receive(hash: String, input: InputStream, temporary: Path) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+
+        Files.newOutputStream(temporary).use { out ->
+            val buffer = ByteArray(CHUNK)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                size += read
+                if (size > limits.maxFileBytes) throw PagesError.TooLarge("A file is at most ${limits.maxFileBytes / MIB} MB")
+                digest.update(buffer, 0, read)
+                out.write(buffer, 0, read)
+            }
+        }
+        val written = digest.digest().toHexString()
+        if (written != hash) throw PagesError.Invalid("The uploaded bytes hash to $written, not $hash")
     }
 
     /** Makes a release the one visitors see. Every blob must be stored first, or nothing changes. */
@@ -120,15 +133,32 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
         val stored = io { release.manifest.files.sumOf { Files.size(blobPath(it.hash)) } }
         if (stored > limits.maxSiteBytes) throw PagesError.TooLarge("A site holds at most ${limits.maxSiteBytes / MIB} MB, the release is ${stored / MIB} MB")
 
-        io { writeText(currentFile(site), release.id) }
-        active[site.value] = release
+        // stamped on every activation, so a rollback counts as the newest release the site had.
+        val activated = release.copy(activatedAt = clock.now())
+        io {
+            write(releaseFile(site, release.id), Release.serializer(), activated)
+            writeText(currentFile(site), release.id)
+        }
+        active[site.value] = activated
         log.info { "Release published: site=[$site] release=[${release.id}] files=[${release.manifest.files.size}] bytes=[$stored]" }
-        prune(site, release)
-        release
+        prune(site, activated)
+        activated
     }
 
     /** The release visitors are served, or null when the site was never published or was taken down. */
     suspend fun currentRelease(site: SiteName): Release? {
+        active[site.value]?.let { return it }
+
+        // anyone may ask for any name, so a site that was never published costs no lock: the map of locks
+        // would otherwise grow with every name a visitor makes up.
+        if (!io { currentFile(site).exists() }) return null
+
+        // filled under the site's lock: one read beside a takedown could put back the site it just removed.
+        return withSite(site) { loadCurrent(site) }
+    }
+
+    /** [currentRelease] for a caller that holds the site's lock already. */
+    private suspend fun loadCurrent(site: SiteName): Release? {
         active[site.value]?.let { return it }
         val id = io { currentFile(site).takeIf { it.exists() }?.readText()?.trim() } ?: return null
         val release = io { readRelease(site, ReleaseId.parse(id)) } ?: return null
@@ -161,14 +191,17 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
         dir.listDirectoryEntries().filter { it.isDirectory() }.mapNotNull { runCatching { SiteName.parse(it.name) }.getOrNull() }
     }.sortedBy { it.value }
 
-    /** Keeps the newest releases and the active one, then sweeps abandoned releases and unused blobs. */
+    /**
+     * Keeps the active release and the newest ones that were ever live, then sweeps abandoned releases and
+     * unused blobs. Uploads still in progress are not counted and not touched: they are another publish's.
+     */
     private suspend fun prune(site: SiteName, keep: Release) {
         io {
             val releases = releasesDir(site).takeIf { it.exists() }?.listDirectoryEntries("*.json").orEmpty()
                 .mapNotNull { file -> runCatching { read(file, Release.serializer()) }.getOrNull()?.let { file to it } }
-            val ordered = releases.sortedByDescending { it.second.createdAt }
-            val retained = ordered.take(limits.releasesKept).map { it.second.id }.toSet() + keep.id
-            for ((file, release) in ordered) {
+            val live = releases.filter { it.second.activatedAt != null }.sortedByDescending { it.second.activatedAt }
+            val retained = live.take(limits.releasesKept).map { it.second.id }.toSet() + keep.id
+            for ((file, release) in live) {
                 if (release.id !in retained) file.deleteIfExists()
             }
         }
@@ -179,7 +212,8 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
      * Drops releases that were started and never activated, across every site, then deletes blobs no
      * release names any more. Cheap: a manifest is small and there are few of them.
      *
-     * An abandoned release is one older than [STALE_RELEASE] that is not the site's current one. Every
+     * An abandoned release is one never made live and older than [STALE_RELEASE]; a release that was once
+     * live is the history a rollback picks from, and only [prune] retires it. Every
      * site is looked at, not only the one that was just published, because a site whose publisher gave
      * up is exactly the one that will not be published again. A site whose lock another call holds is
      * skipped: its releases are being changed there, and the next sweep gets it. [held] is the site the
@@ -204,7 +238,8 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
                         val releases = site.resolve("releases").takeIf { it.exists() }?.listDirectoryEntries("*.json").orEmpty()
                         for (file in releases) {
                             val release = runCatching { read(file, Release.serializer()) }.getOrNull() ?: continue
-                            if (sweeping && release.id != current && release.createdAt < cutoff) {
+                            val abandoned = release.activatedAt == null && release.id != current && release.createdAt < cutoff
+                            if (sweeping && abandoned) {
                                 file.deleteIfExists()
                                 continue
                             }
@@ -230,7 +265,6 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
                         removed++
                     }
                 }
-                runCatching { Files.delete(bucket) }
             }
             if (removed > 0) log.info { "Unused blobs removed: count=[$removed]" }
         }

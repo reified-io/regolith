@@ -213,10 +213,15 @@ sites/<site>/current
   page.
 - Activation writes `current` through an atomic rename: a visitor sees the old release or the new
   one, never a mixture.
-- Rolling back is activating an earlier release that is still kept.
+- Rolling back is activating an earlier release that is still kept. A site keeps the release it
+  serves and the `REGOLITH_PAGES_RELEASES_KEPT` most recently activated, however long ago that was;
+  activating one again counts as its newest activation.
 - A release started and never activated is dropped six hours later, whichever site it belongs to,
   and blobs no release names any more are swept up after every publish and every takedown. So is
   an upload a killed process left half written, once it is six hours old.
+- A sweep holds one lock from reading the manifests to deleting the blobs, and a release is recorded,
+  and its blobs looked up, under the same lock, as is every finished upload put in place. So a blob
+  a new release names, or one it was told it need not upload, is never swept from under it.
 
 ## The intake API
 

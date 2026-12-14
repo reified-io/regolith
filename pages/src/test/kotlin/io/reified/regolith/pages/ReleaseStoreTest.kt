@@ -58,6 +58,26 @@ class ReleaseStoreTest {
         return store.activate(site, ReleaseId.parse(started.release))
     }
 
+    // the history a rollback picks from is the releases that were live, however long ago; only an upload
+    // never made live is abandoned by age.
+    @Test
+    fun `releases that were live stay for a rollback past the age that sweeps abandoned uploads`() = runBlocking<Unit> {
+        val clock = MutableClock()
+        val store = ReleaseStore(root, LIMITS, clock)
+        val first = store.startRelease(site, listOf(ReleaseFile("index.html", sha256("one"), 3)))
+        store.putBlob(sha256("one"), "one".byteInputStream())
+        store.activate(site, ReleaseId.parse(first.release))
+
+        clock.advance(7.hours)
+        val second = store.startRelease(site, listOf(ReleaseFile("index.html", sha256("two"), 3)))
+        store.putBlob(sha256("two"), "two".byteInputStream())
+        store.activate(site, ReleaseId.parse(second.release))
+
+        assertTrue(store.blobPath(sha256("one")).exists(), "the blob of the release before went")
+        assertEquals(first.release, store.activate(site, ReleaseId.parse(first.release)).id)
+        assertEquals(sha256("one"), store.currentRelease(site)?.manifest?.find("index.html")?.hash)
+    }
+
     @Test
     fun `a release becomes visible only once it is activated`() = runBlocking {
         val started = store.startRelease(site, listOf(ReleaseFile("index.html", sha256("hi"), 2)))
