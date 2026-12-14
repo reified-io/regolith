@@ -45,17 +45,23 @@ touching what creates, confines or reaches into a container.
 - The program takes a command: `serve` (default), `pages`, `doctor`, `orphans [adopt | delete]`,
   and `egress`, which the server runs itself — see [architecture](docs/architecture.md#commands).
   `doctor` is read-only and the first thing to run on a host that misbehaves.
-- CI: `.github/workflows/build.yml` runs `./gradlew build detekt` on every push and pull request,
-  with actions pinned by commit and bumped by Dependabot. A GitHub release publishes all three
-  images through `.github/workflows/images.yml`, each tagged with the version, because a server
-  pointed at a sandbox image from another build fails only when a command does. Only the server also
-  takes `latest` and `major.minor`, since a moving sandbox image changes every running sandbox. The
-  same release signs both libraries and uploads them through `.github/workflows/libraries.yml`,
-  which runs in the `maven-central` environment — the one place the Central token and the signing key
-  exist, and it admits release tags and no branch. The upload only stages the deployment: a version
-  published to Maven Central can never be replaced or removed, so releasing it stays a person's click
-  in the Portal. The job refuses a release whose tag and `gradle.properties` version disagree, since
-  images take their tag from git and jars take their version from the build.
+
+## CI and releases
+
+- `.github/workflows/build.yml` runs `./gradlew build detekt` on every push and pull request, with
+  actions pinned by commit and bumped by Dependabot. `images.yml` builds the images on a push to
+  `main` that touches them, without publishing anything.
+- A GitHub release publishes all three images through `images.yml`, each tagged with the version,
+  because a server pointed at a sandbox image from another build fails only when a command does.
+  Only the server also takes `latest` and `major.minor`, since a moving sandbox image changes every
+  running sandbox.
+- The same release signs both libraries and uploads them through `libraries.yml`, which runs in the
+  `maven-central` environment — the one place the Central token and the signing key exist, and it
+  admits release tags and no branch. The upload only stages the deployment: a version published to
+  Maven Central can never be replaced or removed, so releasing it stays a person's click in the
+  Portal.
+- `libraries.yml` refuses a release whose tag and `gradle.properties` version disagree, since images
+  take their tag from git and jars take their version from the build.
 
 ## Server architecture
 
@@ -81,8 +87,11 @@ Rules that keep it that way:
   reads the record and then acts on it — a session start, a policy change, a stop, a delete — does both
   under that lock. `Sessions` is the pool it drives and takes no per-sandbox lock of its own; nothing
   passes a `Sandbox` copy across the lock to start a session from.
-- Locks are taken alias, then sandbox. Code holding one sandbox's lock never waits for another's: it
-  tries it and skips it, as reclaiming a slot does.
+- Locks are taken alias, then sandbox. Code holding a sandbox's lock never waits for another
+  sandbox's or for an alias's: it tries it and skips it, as reclaiming a slot and reviving a failed
+  delete do. Nothing waits for a sandbox's lock while it holds start permits.
+- A sandbox's lock is held across long work only once its session is stopped, as a snapshot does; a
+  copy out of a snapshot pins the snapshot instead, so the source's session can still be stopped.
 - A stop names the session it was decided about and is checked again under the lock, so a session
   started since is never the one that ends. A session leaves the pool only once its container is gone;
   one that would not go stays, marked as ending, until a later stop removes it.
