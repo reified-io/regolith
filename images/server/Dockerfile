@@ -7,7 +7,7 @@
 
 # every base image is pinned by digest, which dependabot refreshes: a tag can be rebuilt under the
 # server, a digest cannot.
-FROM eclipse-temurin:21-jre@sha256:18bb4a91a3dea3f03ee31d3755af34dfb40f904fc77ab56cdc2f092e32fff9c2 AS tools
+FROM eclipse-temurin:21-jre@sha256:29a28010cbba870b62ada5c495c258393aef8476c9ba886059de4901024bbd6b AS tools
 
 # the server drives the host's docker daemon through this binary, so the tarball is verified against a
 # pinned checksum instead of trusting the download. version and checksum change together.
@@ -28,7 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY images/server/scripts/firewall.sh images/server/scripts/homedisk.sh /opt/regolith/scripts/
 RUN chmod 755 /opt/regolith/scripts/*.sh
 
-FROM eclipse-temurin:21-jdk@sha256:0a3f329821dcadf54b2a3033a15e2e9f007069a9db43d7f51897e6b80e726b07 AS build
+FROM eclipse-temurin:21-jdk@sha256:a23dfdaf46f0fed2a5332565fe504fc02cfe0149ca68f6a58722ab96020cf68d AS build
 WORKDIR /src
 COPY gradlew settings.gradle.kts build.gradle.kts gradle.properties detekt.yml ./
 COPY gradle gradle
