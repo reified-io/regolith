@@ -138,10 +138,10 @@ here instead of hard-coding them.
 
 ```json
 {
-  "version": "0.9.0",
+  "version": "0.10.0",
   "protocol": 6,
   "defaults": {
-    "image": "ghcr.io/reified-io/regolith-sandbox:0.9.0",
+    "image": "ghcr.io/reified-io/regolith-sandbox:0.10.0",
     "resources": {"cpus": 1.0, "memoryMb": 1024, "homeMb": 4096},
     "network": {"mode": "public", "allow": []},
     "lifecycle": {"idleStopSeconds": 900, "maxSessionSeconds": 86400, "retainDays": 30},
@@ -149,7 +149,7 @@ here instead of hard-coding them.
     "siteDays": 30
   },
   "limits": {
-    "images": ["ghcr.io/reified-io/regolith-sandbox:0.9.0"],
+    "images": ["ghcr.io/reified-io/regolith-sandbox:0.10.0"],
     "maxCpus": 2.0,
     "maxMemoryMb": 4096,
     "maxHomeMb": 16384,
@@ -257,7 +257,7 @@ The response is a `SandboxInfo`:
 {
   "id": "5f2b9c7d1e3a4f6b8c0d2e4f6a8b0c1d",
   "alias": "user-23",
-  "image": "ghcr.io/reified-io/regolith-sandbox:0.9.0",
+  "image": "ghcr.io/reified-io/regolith-sandbox:0.10.0",
   "imagePolicy": {"mode": "default"},
   "resources": {"cpus": 1.0, "memoryMb": 1024, "homeMb": 4096},
   "network": {"mode": "public", "allow": []},
@@ -269,7 +269,7 @@ The response is a `SandboxInfo`:
     "startedAt": "2026-09-13T12:00:00Z",
     "lastActiveAt": "2026-09-13T12:04:10Z",
     "expiresAt": "2026-09-14T12:00:00Z",
-    "image": "ghcr.io/reified-io/regolith-sandbox:0.8.1"
+    "image": "ghcr.io/reified-io/regolith-sandbox:0.9.0"
   },
   "lastSessionEnd": {"reason": "idle", "at": "2026-09-13T11:40:00Z"},
   "createdAt": "2026-09-01T09:30:00Z",
@@ -306,7 +306,7 @@ touching a home.
 ```json
 {"mode": "default"}
 {"mode": "track", "image": "ghcr.io/reified-io/regolith-sandbox-full"}
-{"mode": "pin", "image": "ghcr.io/reified-io/regolith-sandbox-full:0.9.0"}
+{"mode": "pin", "image": "ghcr.io/reified-io/regolith-sandbox-full:0.10.0"}
 ```
 
 - `default` — the server's default image, whichever that is when a session starts. This is what a
@@ -358,7 +358,7 @@ out stay as they are, and so does any field of `resources` left out. An alias an
 
 ```json
 {"network": {"mode": "none"}}
-{"imagePolicy": {"mode": "pin", "image": "ghcr.io/reified-io/regolith-sandbox:0.9.0"}}
+{"imagePolicy": {"mode": "pin", "image": "ghcr.io/reified-io/regolith-sandbox:0.10.0"}}
 {"imagePolicy": {"mode": "default"}}
 {"resources": {"memoryMb": 2048, "homeMb": 8192}}
 ```
