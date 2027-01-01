@@ -1,5 +1,6 @@
 package io.reified.regolith.pages
 
+import io.ktor.client.request.head
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
@@ -83,6 +84,11 @@ class PublicSitesTest {
         val response = client.get("/nothing/here") { host() }
         assertEquals(HttpStatusCode.NotFound, response.status)
         assertEquals("<h1>lost</h1>", response.bodyAsText())
+        val part = client.get("/missing.mp4") {
+            host()
+            header(HttpHeaders.Range, "bytes=0-3")
+        }
+        assertEquals(HttpStatusCode.NotFound, part.status, "a part of the page that says there is none")
     }
 
     // a browser escapes a space and a letter outside ascii in the path it sends; the manifest holds neither escaped
@@ -105,6 +111,22 @@ class PublicSitesTest {
             assertEquals(HttpStatusCode.NotFound, response.status, "$host was served something")
         }
     }
+
+    @Test
+    fun `a page answers a head with its headers alone, and a part of a file is a part`() = siteTest(mapOf("index.html" to "<h1>home</h1>")) {
+        val head = client.head("/") { host() }
+        assertEquals(HttpStatusCode.OK, head.status)
+        assertEquals("nosniff", head.headers["X-Content-Type-Options"])
+        assertEquals("", head.bodyAsText())
+
+        val part = client.get("/") {
+            host()
+            header(HttpHeaders.Range, "bytes=4-7")
+        }
+        assertEquals(HttpStatusCode.PartialContent, part.status)
+        assertEquals("home", part.bodyAsText())
+    }
+
 }
 
 private fun io.ktor.client.request.HttpRequestBuilder.host() {

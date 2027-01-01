@@ -4,14 +4,22 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.reified.regolith.protocol.RegolithJson
 import io.reified.regolith.protocol.pages.ReleaseFile
 import io.reified.regolith.protocol.pages.ReleaseStarted
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
+import java.io.IOException
 import java.io.InputStream
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.createDirectories
@@ -20,6 +28,7 @@ import kotlin.io.path.deleteIfExists
 import kotlin.io.path.exists
 import kotlin.io.path.getLastModifiedTime
 import kotlin.io.path.isDirectory
+import kotlin.io.path.isRegularFile
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.moveTo
 import kotlin.io.path.name
@@ -41,13 +50,17 @@ import kotlin.time.toKotlinInstant
  *
  * A release is immutable, so publishing the same file twice stores one blob and a rollback is a
  * pointer away. Activation writes `current` through a temporary file and an atomic rename: a visitor
- * sees the old release or the new one, never a mixture. Nothing here ever maps a request path onto a
+ * sees the old release or the new one, never a mixture. Every file is synced before it takes its name, so
+ * a power cut leaves no name on bytes that were not written. Nothing here ever maps a request path onto a
  * filesystem path — serving looks a manifest key up and reads the blob it names.
  */
 class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limits, private val clock: Clock = Clock.System) {
     private val locks = ConcurrentHashMap<String, Mutex>()
     private val blobs = Mutex()
-    private val active = ConcurrentHashMap<String, Release>()
+
+    // held while a site is counted and made live, so first activations side by side cannot pass the limit.
+    private val capacity = Mutex()
+    private val active = ReleaseCache(Runtime.getRuntime().maxMemory() / CACHE_SHARE)
 
     /** Records the files a release will serve and reports the blobs the server does not have yet. */
     suspend fun startRelease(site: SiteName, files: List<ReleaseFile>): ReleaseStarted = withSite(site) {
@@ -63,10 +76,7 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
         val total = entries.sumOf { it.size }
         if (total > limits.maxSiteBytes) throw PagesError.TooLarge("A site holds at most ${limits.maxSiteBytes / MIB} MB, asked for ${total / MIB} MB")
 
-        if (loadCurrent(site) == null && sitesOnDisk().size >= limits.maxSites) {
-            throw PagesError.Conflict("This server holds its limit of ${limits.maxSites} sites")
-        }
-
+        if (loadCurrent(site) == null) requireRoom(site)
         val release = Release(ReleaseId.random().value, site.value, Manifest(entries), clock.now())
         // the manifest is written and the blobs looked up under the lock a sweep holds throughout: a blob
         // reported present is then named by a manifest the next sweep reads, so it is never swept from under it.
@@ -75,22 +85,27 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
                 releasesDir(site).createDirectories()
                 write(releaseFile(site, release.id), Release.serializer(), release)
             }
-            ReleaseStarted(release.id, entries.map { it.hash }.distinct().filterNot { io { blobPath(it).exists() } })
+            ReleaseStarted(release.id, io { missing(entries) })
         }
+    }
+
+    // by size too: a blob a full disk or an older version cut short is asked for again rather than served.
+    private fun missing(files: List<FileEntry>): List<String> =
+        files.distinctBy { it.hash }.filterNot { file -> blobPath(file.hash).let { it.exists() && Files.size(it) == file.size } }.map { it.hash }
+
+    // without the site itself, whose damaged pointer still counts as one.
+    private suspend fun requireRoom(site: SiteName) {
+        val live = io { sitesOnDisk().count { it != site && currentFile(it).exists() } }
+        if (live >= limits.maxSites) throw PagesError.Conflict("This server holds its limit of ${limits.maxSites} sites")
     }
 
     /**
      * Stores one blob, verifying its hash while it is written and refusing anything past the file cap.
-     * The bytes are hashed as they arrive, so a caller cannot have a file stored under another's name.
+     * The bytes are hashed as they arrive, so a caller cannot have a file stored under another's name. One
+     * already stored is written again: it is sent only when what is there was found wanting.
      */
     suspend fun putBlob(hash: String, input: InputStream) {
         val target = blobPath(hash(hash))
-
-        if (io { target.exists() }) {
-            io { input.close() }
-            return
-        }
-
         val temporary = io {
             target.parent.createDirectories()
             createTempFile(target.parent, INCOMING, ".part")
@@ -100,7 +115,7 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
             io { receive(hash, input, temporary) }
             // in place under the sweep's lock, so a sweep never reads the manifests before this blob arrives
             // and deletes it after.
-            blobs.withLock { io { temporary.moveTo(target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING) } }
+            blobs.withLock { io { settle(temporary, target) } }
         } finally {
             io { temporary.deleteIfExists() }
         }
@@ -128,21 +143,38 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
     /** Makes a release the one visitors see. Every blob must be stored first, or nothing changes. */
     suspend fun activate(site: SiteName, id: ReleaseId): Release = withSite(site) {
         val release = io { readRelease(site, id) } ?: throw PagesError.NotFound("No release $id for `$site`")
-        val missing = release.manifest.files.map { it.hash }.distinct().filterNot { io { blobPath(it).exists() } }
-        if (missing.isNotEmpty()) throw PagesError.Conflict("${missing.size} of the release's files were never uploaded")
+        val missing = io { missing(release.manifest.files) }
+        if (missing.isNotEmpty()) throw PagesError.Conflict("${missing.size} of the release's files were never uploaded, or not at the size it names")
         val stored = io { release.manifest.files.sumOf { Files.size(blobPath(it.hash)) } }
         if (stored > limits.maxSiteBytes) throw PagesError.TooLarge("A site holds at most ${limits.maxSiteBytes / MIB} MB, the release is ${stored / MIB} MB")
 
         // stamped on every activation, so a rollback counts as the newest release the site had.
         val activated = release.copy(activatedAt = clock.now())
-        io {
-            write(releaseFile(site, release.id), Release.serializer(), activated)
-            writeText(currentFile(site), release.id)
+        capacity.withLock {
+            if (loadCurrent(site) == null) requireRoom(site)
+            // what is served from memory changes with the pointer, whatever becomes of the caller in between.
+            withContext(NonCancellable) {
+                io {
+                    write(releaseFile(site, release.id), Release.serializer(), activated)
+                    writeText(currentFile(site), release.id)
+                }
+                active[site.value] = activated
+            }
         }
-        active[site.value] = activated
         log.info { "Release published: site=[$site] release=[${release.id}] files=[${release.manifest.files.size}] bytes=[$stored]" }
-        prune(site, activated)
+        tidying("after a publish") { prune(site, activated) }
         activated
+    }
+
+    // what visitors see has changed by now, and the caller is told so: cleaning up behind it is not its concern.
+    private suspend fun tidying(what: String, action: suspend () -> Unit) {
+        try {
+            action()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error(e) { "Cleaning up $what failed; the next publish tries again" }
+        }
     }
 
     /** The release visitors are served, or null when the site was never published or was taken down. */
@@ -160,36 +192,62 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
     /** [currentRelease] for a caller that holds the site's lock already. */
     private suspend fun loadCurrent(site: SiteName): Release? {
         active[site.value]?.let { return it }
-        val id = io { currentFile(site).takeIf { it.exists() }?.readText()?.trim() } ?: return null
-        val release = io { readRelease(site, ReleaseId.parse(id)) } ?: return null
+        val release = io {
+            try {
+                currentFile(site).takeIf { it.exists() }?.let { readRelease(site, ReleaseId.parse(it.readText().trim())) }
+            } catch (e: PagesError.Invalid) {
+                unreadable(site, e)
+            } catch (e: SerializationException) {
+                unreadable(site, e)
+            }
+        } ?: return null
         active[site.value] = release
 
         return release
     }
 
-    /** Takes a site down and forgets every release of it; the blobs go with the next sweep. */
+    // one damaged file is that site's loss, which its next publish makes good, and no other site's.
+    private fun unreadable(site: SiteName, cause: Exception): Release? {
+        log.error { "The release a site serves cannot be read, so it serves none: site=[$site] ${cause.message}" }
+
+        return null
+    }
+
+    /**
+     * Takes a site down and forgets every release of it; the blobs go with the next sweep. The pointer goes
+     * first, and the site is down with it: a failure there is the caller's to hear of, one after it only
+     * leaves releases for a later sweep.
+     */
     suspend fun delete(site: SiteName): Boolean = withSite(site) {
         val dir = siteDir(site)
         if (!io { dir.exists() }) return@withSite false
-        io { dir.toFile().deleteRecursively() }
-        active.remove(site.value)
+        withContext(NonCancellable) {
+            io { if (currentFile(site).deleteIfExists()) syncName(dir) }
+            active.remove(site.value)
+        }
         log.info { "Site taken down: site=[$site]" }
-        collect(held = site)
+        tidying("after a takedown") {
+            io { check(dir.toFile().deleteRecursively()) { "Releases of $site could not all be deleted" } }
+            collect(held = site)
+        }
         true
     }
 
     /** Every site that has something published. */
-    suspend fun sites(): List<Pair<SiteName, Release>> = sitesOnDisk().mapNotNull { name ->
+    suspend fun sites(): List<Pair<SiteName, Release>> = io { sitesOnDisk() }.mapNotNull { name ->
         currentRelease(name)?.let { name to it }
     }
 
     fun blobPath(hash: String): Path = root.resolve("blobs").resolve(hash.take(2)).resolve(hash)
 
-    private suspend fun sitesOnDisk(): List<SiteName> = io {
+    private fun sitesOnDisk(): List<SiteName> {
         val dir = root.resolve("sites")
-        if (!dir.exists()) return@io emptyList()
-        dir.listDirectoryEntries().filter { it.isDirectory() }.mapNotNull { runCatching { SiteName.parse(it.name) }.getOrNull() }
-    }.sortedBy { it.value }
+        if (!dir.exists()) return emptyList()
+
+        return dir.listDirectoryEntries().filter { it.isDirectory() }
+            .mapNotNull { runCatching { SiteName.parse(it.name) }.getOrNull() }
+            .sortedBy { it.value }
+    }
 
     /**
      * Keeps the active release and the newest ones that were ever live, then sweeps abandoned releases and
@@ -197,23 +255,34 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
      */
     private suspend fun prune(site: SiteName, keep: Release) {
         io {
-            val releases = releasesDir(site).takeIf { it.exists() }?.listDirectoryEntries("*.json").orEmpty()
-                .mapNotNull { file -> runCatching { read(file, Release.serializer()) }.getOrNull()?.let { file to it } }
-            val live = releases.filter { it.second.activatedAt != null }.sortedByDescending { it.second.activatedAt }
-            val retained = live.take(limits.releasesKept).map { it.second.id }.toSet() + keep.id
-            for ((file, release) in live) {
-                if (release.id !in retained) file.deleteIfExists()
+            // the dates alone are kept of each: a manifest can be large, and there are as many as were published.
+            val live = entries(releasesDir(site), "*.json")
+                .mapNotNull { file -> readOrDrop(file, keep)?.activatedAt?.let { file to it } }
+                .sortedByDescending { it.second }
+            for ((file, _) in live.drop(limits.releasesKept)) {
+                if (file != releaseFile(site, keep.id)) file.deleteIfExists()
             }
         }
         collect(held = site)
     }
 
+    // a damaged release of the site just published is history nothing can go back to, and would keep every
+    // blob there is from the sweep.
+    private fun readOrDrop(file: Path, keep: Release): Release? = try {
+        read(file, Release.serializer())
+    } catch (e: SerializationException) {
+        log.warn { "A damaged release is dropped with the publish after it: file=[$file] ${e.message}" }
+        if (file.name != "${keep.id}.json") file.deleteIfExists()
+        null
+    }
+
     /**
      * Drops releases that were started and never activated, across every site, then deletes blobs no
-     * release names any more. Cheap: a manifest is small and there are few of them.
+     * release names any more. A manifest that cannot be read names blobs nobody knows, so then no blob goes.
      *
-     * An abandoned release is one never made live and older than [STALE_RELEASE]; a release that was once
-     * live is the history a rollback picks from, and only [prune] retires it. Every
+     * An abandoned release is one older than [STALE_RELEASE] that was never made live, or whose site was taken
+     * down; a release that was once live is otherwise the history a rollback picks from, and only [prune]
+     * retires it. A site left with none goes too. Every
      * site is looked at, not only the one that was just published, because a site whose publisher gave
      * up is exactly the one that will not be published again. A site whose lock another call holds is
      * skipped: its releases are being changed there, and the next sweep gets it. [held] is the site the
@@ -225,40 +294,51 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
     private suspend fun collect(held: SiteName) = blobs.withLock {
         val cutoff = clock.now() - STALE_RELEASE
         io {
-            val referenced = mutableSetOf<String>()
-            val sites = root.resolve("sites")
-            if (sites.exists()) {
-                for (site in sites.listDirectoryEntries().filter { it.isDirectory() }) {
-                    val lock = locks.computeIfAbsent(site.name) { Mutex() }
-                    val own = site.name == held.value
-                    val locked = !own && lock.tryLock()
-                    val sweeping = own || locked
-                    try {
-                        val current = site.resolve("current").takeIf { it.exists() }?.readText()?.trim()
-                        val releases = site.resolve("releases").takeIf { it.exists() }?.listDirectoryEntries("*.json").orEmpty()
-                        for (file in releases) {
-                            val release = runCatching { read(file, Release.serializer()) }.getOrNull() ?: continue
-                            val abandoned = release.activatedAt == null && release.id != current && release.createdAt < cutoff
-                            if (sweeping && abandoned) {
-                                file.deleteIfExists()
-                                continue
-                            }
-                            release.manifest.files.forEach { referenced += it.hash }
+            val referenced = HashIndex()
+            var unread = 0
+            for (site in entries(root.resolve("sites")).filterNot { it.isRegularFile() }) {
+                val lock = locks.computeIfAbsent(site.name) { Mutex() }
+                val own = site.name == held.value
+                val locked = !own && lock.tryLock()
+                val sweeping = own || locked
+                try {
+                    val current = currentOf(site)
+                    var left = 0
+                    for (file in entries(site.resolve("releases"), "*.json")) {
+                        left++
+                        val release = try {
+                            read(file, Release.serializer())
+                        } catch (e: NoSuchFileException) {
+                            // a site this sweep has no lock on is being taken down.
+                            continue
+                        } catch (e: Exception) {
+                            log.error { "A release cannot be read, so no blob is deleted: file=[$file] ${e.message}" }
+                            unread++
+                            continue
                         }
-                    } finally {
-                        if (locked) lock.unlock()
+                        val abandoned = (release.activatedAt == null || current == null) && release.id != current && release.createdAt < cutoff
+                        if (sweeping && abandoned) {
+                            file.deleteIfExists()
+                            left--
+                            continue
+                        }
+                        release.manifest.files.forEach { referenced += it.hash }
                     }
+                    if (sweeping && current == null && left == 0) site.toFile().deleteRecursively()
+                } finally {
+                    if (locked) lock.unlock()
                 }
             }
             val blobRoot = root.resolve("blobs")
-            if (!blobRoot.exists()) return@io
+            if (!blobRoot.exists() || unread > 0) return@io
+            referenced.seal()
             var removed = 0
             for (bucket in blobRoot.listDirectoryEntries().filter { it.isDirectory() }) {
                 for (blob in bucket.listDirectoryEntries()) {
                     val unused = if (blob.name.startsWith(INCOMING)) {
                         blob.getLastModifiedTime().toInstant().toKotlinInstant() < cutoff
                     } else {
-                        blob.name !in referenced
+                        HASH.matches(blob.name) && blob.name !in referenced
                     }
                     if (unused) {
                         blob.deleteIfExists()
@@ -268,6 +348,23 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
             }
             if (removed > 0) log.info { "Unused blobs removed: count=[$removed]" }
         }
+    }
+
+    /**
+     * What [dir] holds, or nothing when it is not there. Anything else that keeps it from being listed is an
+     * error: asking first whether it exists would take a disk that cannot answer for a directory with nothing in
+     * it, and what it names for unused.
+     */
+    private fun entries(dir: Path, glob: String = "*"): List<Path> = try {
+        dir.listDirectoryEntries(glob)
+    } catch (_: NoSuchFileException) {
+        emptyList()
+    }
+
+    private fun currentOf(site: Path): String? = try {
+        site.resolve("current").readText().trim()
+    } catch (_: NoSuchFileException) {
+        null
     }
 
     private fun siteDir(site: SiteName): Path = root.resolve("sites").resolve(site.value)
@@ -291,8 +388,26 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
         file.parent.createDirectories()
         val temporary = file.resolveSibling("${file.name}.tmp")
         temporary.writeText(text)
-        temporary.moveTo(file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        settle(temporary, file)
     }
+
+    /** Gives [temporary] its final name once its bytes are on the disk, and has the name there too. */
+    private fun settle(temporary: Path, file: Path) {
+        sync(temporary)
+        temporary.moveTo(file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        syncName(file.parent)
+    }
+
+    // the name is there for anyone who looks by now; a failure only means a power cut could take it back.
+    private fun syncName(dir: Path) {
+        try {
+            sync(dir)
+        } catch (e: IOException) {
+            log.warn { "A directory could not be synced after a change in it: dir=[$dir] ${e.message}" }
+        }
+    }
+
+    private fun sync(path: Path) = FileChannel.open(path, StandardOpenOption.READ).use { it.force(true) }
 
     private fun hash(raw: String): String {
         requireValid(HASH.matches(raw)) { "A file hash is 64 hexadecimal characters" }
@@ -310,6 +425,9 @@ class ReleaseStore(private val root: Path, private val limits: PagesConfig.Limit
         val HASH = Regex("[0-9a-f]{64}")
         val STALE_RELEASE = 6.hours
         const val INCOMING = "incoming-"
+
+        /** What part of the heap the releases being served may take: one in this many. */
+        const val CACHE_SHARE = 8
         const val CHUNK = 64 * 1024
         const val MIB = 1024L * 1024L
     }

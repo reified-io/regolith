@@ -17,6 +17,16 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     env_file: .env
+    environment:
+      # when the control plane runs from this same .env, its token opens every sandbox: the role that
+      # faces the internet is not given it.
+      REGOLITH_TOKEN: ""
+      REGOLITH_TOKEN_FILE: ""
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
     ports:
       # what visitors reach, normally behind a CDN or a tunnel that terminates TLS.
       - "${REGOLITH_PAGES_PUBLISH:-127.0.0.1:8081}:8081"

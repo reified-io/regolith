@@ -9,15 +9,20 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.http.content.LocalFileContent
+import io.ktor.server.plugins.BadRequestException
+import io.ktor.server.plugins.autohead.AutoHeadResponse
+import io.ktor.server.plugins.partialcontent.PartialContent
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.host
 import io.ktor.server.request.path
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.github.oshai.kotlinlogging.KotlinLogging
+import java.nio.file.Files
 
 private val log = KotlinLogging.logger {}
 
@@ -27,7 +32,14 @@ private val log = KotlinLogging.logger {}
  * that names a file no release holds.
  */
 fun Application.publicSites(config: PagesConfig, store: ReleaseStore) {
+    install(AutoHeadResponse)
+    install(PartialContent)
     install(StatusPages) {
+        // an address that is not valid escaping, which the router refuses before any route: it names nothing,
+        // and anyone can send one, so it costs the log nothing.
+        exception<BadRequestException> { call, _ ->
+            call.absent(config, "Not found.")
+        }
         exception<Throwable> { call, cause ->
             log.error(cause) { "Serving failed: host=[${call.request.host()}] path=[${call.request.path()}]" }
             call.harden(config)
@@ -40,8 +52,7 @@ fun Application.publicSites(config: PagesConfig, store: ReleaseStore) {
             val site = call.site(config)
             val release = site?.let { store.currentRelease(it) }
             if (release == null) {
-                call.harden(config)
-                call.respondText("There is no site at this address.", ContentType.Text.Plain, HttpStatusCode.NotFound)
+                call.absent(config, "There is no site at this address.")
                 return@get
             }
             call.serve(config, store, release)
@@ -86,14 +97,21 @@ private fun ApplicationCall.decodedPath(): String? = try {
     null
 }
 
-/** A site's own `404.html` when it has one, so a published app can answer for its unknown paths. */
-private suspend fun ApplicationCall.notFound(config: PagesConfig, store: ReleaseStore, release: Release) {
+private suspend fun ApplicationCall.absent(config: PagesConfig, text: String) {
     harden(config)
     response.header(HttpHeaders.CacheControl, "no-store")
-    val page = release.manifest.find(SitePaths.NOT_FOUND_PAGE)
-        ?: return respondText("Not found.", ContentType.Text.Plain, HttpStatusCode.NotFound)
-    response.status(HttpStatusCode.NotFound)
-    respond(LocalFileContent(store.blobPath(page.hash).toFile(), ContentType.parse(page.contentType)))
+    respondText(text, ContentType.Text.Plain, HttpStatusCode.NotFound)
+}
+
+/** A site's own `404.html` when it has one, so a published app can answer for its unknown paths. */
+private suspend fun ApplicationCall.notFound(config: PagesConfig, store: ReleaseStore, release: Release) {
+    val page = release.manifest.find(SitePaths.NOT_FOUND_PAGE) ?: return absent(config, "Not found.")
+    harden(config)
+    response.header(HttpHeaders.CacheControl, "no-store")
+    // as a stream and not as a file, of which a request for a range would get a part, and a 206 with it.
+    respondOutputStream(ContentType.parse(page.contentType), HttpStatusCode.NotFound, page.size) {
+        Files.copy(store.blobPath(page.hash), this)
+    }
 }
 
 /**

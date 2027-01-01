@@ -45,9 +45,10 @@ REGOLITH_PAGES_URL=http://pages:8082
 
 `docker compose up -d` starts both. The control plane reaches the intake by its service name, on the
 project's own network, so nothing is published for it, and both roles read the one token. Sandboxes
-never reach it: they run on a network of their own, where private addresses are refused. Leave
-`JAVA_OPTS` unset here — both containers would take it, and the flags for a small machine starve the
-control plane.
+never reach it: they run on a network of their own, where private addresses are refused.
+`compose.pages.yaml` blanks the control plane's own token for this role, which faces the internet and has
+no use for it. Leave `JAVA_OPTS` unset here — both containers would take it, and the flags for a small
+machine starve the control plane.
 
 ### Over the internet, with HTTPS and the token
 
@@ -132,8 +133,10 @@ The intake takes the same three as `REGOLITH_PAGES_API_TLS_CERT`, `REGOLITH_PAGE
 intake's own name, and a client CA only when a CDN sits in front of the intake as well.
 
 The files are read before anything listens. The role refuses to start on a key that belongs to
-another certificate, or on a certificate that has expired. No keystore is written to disk and no
-password is chosen: both exist only in memory. TLS 1.2 and 1.3 only.
+another certificate, or on a certificate that has expired. A renewed certificate is read at the next
+start, so restart the role after replacing one. No keystore is written to disk and no password is
+chosen: both exist only in memory. TLS 1.2 and 1.3 only, and HTTP/1.1 over it: HTTP/2 is for the CDN or
+proxy in front, since the role would have to hold in memory whatever a client sends over one.
 
 Behind a CDN that pulls from this origin, that is the whole setup, and nothing needs renewing: the
 CDN's origin certificate is long-lived. Give its origin-pull CA as `REGOLITH_PAGES_TLS_CLIENT_CA`,
@@ -155,7 +158,8 @@ label, a host outside the domain — gets a plain `404`.
 - A path no release holds gets the site's own `404.html` when it ships one, otherwise a plain `404`.
 - The content type comes from the file's extension, never from what the publisher claimed.
 - A file comes with its hash as `ETag` and `Cache-Control: public, max-age=60`; a request that
-  repeats the `ETag` gets `304` without the bytes. A `404` is never cached.
+  repeats the `ETag` gets `304` without the bytes. `HEAD` gets the headers alone, and a `Range` its part
+  of the file, as a video player asks for. A `404` is never cached.
 
 Every answer, a `404` or an error included, carries `X-Content-Type-Options: nosniff`,
 `Referrer-Policy: no-referrer` and a `Content-Security-Policy` that by default refuses framing and
@@ -172,7 +176,7 @@ files it published.
 | `REGOLITH_PAGES_MAX_FILE_MB` | `25` | One file |
 | `REGOLITH_PAGES_MAX_SITE_MB` | `256` | Everything one release serves |
 | `REGOLITH_PAGES_RELEASES_KEPT` | `5` | Releases kept per site, for rollback |
-| `REGOLITH_PAGES_MAX_SITES` | `200` | Sites on this server |
+| `REGOLITH_PAGES_MAX_SITES` | `200` | Live sites on this server |
 | `REGOLITH_PAGES_RESERVED` | — | Extra labels nobody may publish, comma-separated, on top of `www`, `api`, `mail`, `preview` and the rest |
 
 Every path is checked before a byte is stored. It must stay inside the site, be at most 12 levels
@@ -213,16 +217,21 @@ sites/<site>/current
 - Publishing the same file twice stores one blob, so changing one page of a site re-uploads one
   page.
 - Activation writes `current` through an atomic rename: a visitor sees the old release or the new
-  one, never a mixture.
+  one, never a mixture. Every file is on the disk before it takes its name, so a power cut leaves none
+  that is empty, and a blob found at the wrong size is asked for again at the next publish.
+- A takedown removes `current` first, and the site is down with it.
 - Rolling back is activating an earlier release that is still kept. A site keeps the release it
   serves and the `REGOLITH_PAGES_RELEASES_KEPT` most recently activated, however long ago that was;
   activating one again counts as its newest activation.
 - A release started and never activated is dropped six hours later, whichever site it belongs to,
-  and blobs no release names any more are swept up after every publish and every takedown. So is
+  a site that never had another goes with it, and blobs no release names any more are swept up after every publish and every takedown. So is
   an upload a killed process left half written, once it is six hours old.
 - A sweep holds one lock from reading the manifests to deleting the blobs, and a release is recorded,
   and its blobs looked up, under the same lock, as is every finished upload put in place. So a blob
-  a new release names, or one it was told it need not upload, is never swept from under it.
+  a new release names, or one it was told it need not upload, is never swept from under it. A release
+  that cannot be read stops the sweep before any blob goes, since nobody knows what it names: the log
+  says which file it is, and the next publish of that site drops it.
+- The releases being served are kept in memory up to an eighth of the heap, and read again past that.
 
 ## The intake API
 

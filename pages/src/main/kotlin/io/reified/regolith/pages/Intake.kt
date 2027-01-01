@@ -21,7 +21,7 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import io.reified.regolith.protocol.ErrorBody
 import io.reified.regolith.protocol.ErrorCodes
 import io.reified.regolith.protocol.PROBLEM_JSON
@@ -175,7 +175,7 @@ private suspend fun <T> ApplicationCall.respondJson(serializer: KSerializer<T>, 
 }
 
 private suspend fun <T> ApplicationCall.jsonBody(serializer: KSerializer<T>): T {
-    val bytes = receiveChannel().readRemaining(MAX_JSON_BYTES + 1L).readByteArray()
+    val bytes = receiveChannel().readBuffer(MAX_JSON_BYTES + 1L).readByteArray()
     if (bytes.size > MAX_JSON_BYTES) throw PagesError.TooLarge("JSON bodies are limited to $MAX_JSON_BYTES bytes")
     if (bytes.isEmpty()) throw PagesError.Invalid("A JSON body is required")
 

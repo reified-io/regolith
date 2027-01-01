@@ -1,5 +1,6 @@
 package io.reified.regolith.pages
 
+import kotlin.io.path.readText
 import io.reified.regolith.protocol.pages.ReleaseFile
 import java.nio.file.Files
 import java.nio.file.Path
@@ -197,5 +198,85 @@ class ReleaseStoreTest {
 
         val oversize = "x".repeat(LIMITS.maxFileBytes.toInt() + 1)
         assertFailsWith<PagesError.TooLarge> { store.putBlob(sha256(oversize), oversize.byteInputStream()) }
+    }
+
+    // a manifest nobody can read names blobs nobody knows: swept as unused, they took live sites with them.
+    @Test
+    fun `a manifest that cannot be read keeps every blob there is`() = runBlocking<Unit> {
+        val other = SiteName.parse("other")
+        val started = store.startRelease(other, listOf(ReleaseFile("index.html", sha256("other"), 5)))
+        store.putBlob(sha256("other"), "other".byteInputStream())
+        store.activate(other, ReleaseId.parse(started.release))
+        val manifest = root.resolve("sites/other/releases/${started.release}.json")
+        val whole = manifest.readText()
+        manifest.writeText(whole.take(40))
+
+        publish("index.html" to "mine")
+        assertTrue(store.blobPath(sha256("other")).exists(), "the files of a live site were swept")
+
+        manifest.writeText(whole)
+        assertEquals("index.html", ReleaseStore(root, LIMITS).currentRelease(other)?.manifest?.files?.single()?.path)
+    }
+
+    @Test
+    fun `a site whose pointer is damaged serves nothing, hides no other site, and is whole again once published`() = runBlocking {
+        val names = (1..LIMITS.maxSites).map { SiteName.parse("site-$it") }
+        suspend fun ReleaseStore.put(name: SiteName, text: String) {
+            val started = startRelease(name, listOf(ReleaseFile("index.html", sha256(text), text.length.toLong())))
+            putBlob(sha256(text), text.byteInputStream())
+            activate(name, ReleaseId.parse(started.release))
+        }
+        for (name in names) store.put(name, "one")
+        root.resolve("sites/site-1/current").writeText("")
+        // a store of its own: the first one still has the release in memory.
+        val restarted = ReleaseStore(root, LIMITS)
+
+        assertNull(restarted.currentRelease(names.first()))
+        assertEquals(names.drop(1), restarted.sites().map { it.first })
+        // at the limit, and the damaged site is one of those that make it up.
+        restarted.put(names.first(), "two")
+        assertEquals(names, ReleaseStore(root, LIMITS).sites().map { it.first })
+    }
+
+    @Test
+    fun `a blob cut short is asked for again and replaced`() = runBlocking {
+        publish("index.html" to "whole")
+        store.blobPath(sha256("whole")).writeText("")
+
+        publish("index.html" to "whole")
+
+        assertEquals("whole", store.blobPath(sha256("whole")).readText())
+    }
+
+    @Test
+    fun `only live sites count against the limit, and one that never went live leaves nothing`() = runBlocking<Unit> {
+        val clock = MutableClock()
+        val store = ReleaseStore(root, LIMITS, clock)
+        suspend fun start(name: String) = store.startRelease(SiteName.parse(name), listOf(ReleaseFile("index.html", sha256("hi"), 2)))
+        store.putBlob(sha256("hi"), "hi".byteInputStream())
+        repeat(5) { start("never-$it") }
+        val started = (1..LIMITS.maxSites + 1).map { "site-$it" to start("site-$it") }
+        store.putBlob(sha256("hi"), "hi".byteInputStream())
+        for ((name, release) in started.dropLast(1)) store.activate(SiteName.parse(name), ReleaseId.parse(release.release))
+
+        val (last, release) = started.last()
+        assertFailsWith<PagesError.Conflict> { store.activate(SiteName.parse(last), ReleaseId.parse(release.release)) }
+        assertFailsWith<PagesError.Conflict> { start("one-more") }
+        clock.advance(7.hours)
+        store.delete(SiteName.parse("site-1"))
+        assertEquals(listOf("site-2", "site-3"), root.resolve("sites").listDirectoryEntries().map { it.fileName.toString() }.sorted())
+    }
+
+    @Test
+    fun `the releases kept in memory stay within their share of it`() {
+        fun release(name: String, files: Int) =
+            Release("r", name, Manifest((1..files).map { FileEntry("file-$it", sha256("$it"), 1, "text/plain") }), Instant.parse("2026-09-13T12:00:00Z"))
+        val cache = ReleaseCache(maxBytes = 10_000)
+        for (name in listOf("a", "b", "c")) cache[name] = release(name, files = 10)
+        cache["huge"] = release("huge", files = 1000)
+
+        assertNull(cache["a"])
+        assertEquals("c", cache["c"]?.site)
+        assertNull(cache["huge"])
     }
 }

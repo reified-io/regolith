@@ -16,6 +16,7 @@ import javax.net.ssl.TrustManagerFactory
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
@@ -63,7 +64,10 @@ class ListenerTlsTest {
 
         return (context.socketFactory.createSocket("127.0.0.1", port) as SSLSocket).use { socket ->
             socket.soTimeout = 5_000
+            socket.sslParameters = socket.sslParameters.apply { applicationProtocols = arrayOf("h2", "http/1.1") }
             socket.startHandshake()
+            // over http/2 the engine queues a body without a bound, so it is never agreed on.
+            assertNotEquals("h2", socket.applicationProtocol)
             socket.outputStream.write("GET $path HTTP/1.1\r\n${headers}Connection: close\r\n\r\n".toByteArray())
             socket.outputStream.flush()
             socket.inputStream.readBytes().decodeToString()
@@ -78,6 +82,16 @@ class ListenerTlsTest {
         val response = get("/", "Host: demo.example.test\r\n")
         assertTrue(response.startsWith("HTTP/1.1 200"), response.lineSequence().first())
         assertContains(response, "<h1>over tls</h1>")
+    }
+
+    // the router refuses these before any route, and each one cost the log a stack trace.
+    @Test
+    fun `an address that is not valid escaping is a page that does not exist`() = withListener(clientCa = false, sites) {
+        for (path in listOf("/%zz", "/?a=%zz")) {
+            val response = get(path, "Host: demo.example.test\r\n")
+            assertTrue(response.startsWith("HTTP/1.1 404"), response)
+            assertContains(response, "nosniff")
+        }
     }
 
     // origin pulls: a visitor who finds the machine's address cannot skip the cdn in front of it

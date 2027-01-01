@@ -53,6 +53,9 @@ internal fun listener(host: String, port: Int, tls: TlsMaterial?, module: io.kto
     embeddedServer(
         Netty,
         configure = {
+            // the engine queues whatever body an http/2 stream sends while its answer waits, without a bound, so
+            // one connection could fill the memory; over http/1.1 a body nobody reads stops at the socket.
+            enableHttp2 = false
             if (tls == null) {
                 connector {
                     this.host = host
