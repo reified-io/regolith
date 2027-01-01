@@ -69,4 +69,13 @@ class OpeningsTest {
 
         assertNull(HttpHead.read(endless))
     }
+
+    @Test
+    fun `an address inside a path or its query is not where the request goes`() {
+        assertEquals("example.com", HttpHead.host("GET /login?next=https://other.com/ HTTP/1.1\r\nHost: example.com"))
+        assertEquals("example.com", HttpHead.host("OPTIONS * HTTP/1.1\r\nHost: example.com"))
+        assertEquals("example.com", HttpHead.host("GET http://example.com/x HTTP/1.1\r\nHost: example.com"))
+        assertEquals(null, HttpHead.host("GET http://other.com/x HTTP/1.1\r\nHost: example.com"))
+        assertEquals(null, HttpHead.host("GET other.com/x HTTP/1.1\r\nHost: example.com"))
+    }
 }

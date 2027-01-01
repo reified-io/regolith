@@ -10,8 +10,12 @@ import java.io.ByteArrayOutputStream
 internal object Dns {
     const val HEADER = 12
     const val TYPE_A = 1
+    const val NOERROR = 0
     const val NXDOMAIN = 3
     const val SERVFAIL = 2
+
+    /** SVCB and HTTPS records, which carry the keys a client hides the name it asks for with. */
+    val SERVICE_TYPES = setOf(64, 65)
 
     private const val CLASS_IN = 1
     private const val TYPE_OPT = 41
@@ -21,8 +25,8 @@ internal object Dns {
     private const val OPCODE_AND_RD = 0x7900
     private const val EDNS_PAYLOAD = 1232
 
-    /** The question of a standard query: its id, the name asked for, and where the question ends. */
-    class Question(val id: Int, val name: String, val end: Int)
+    /** The question of a standard query: its id, the name and type asked for, and where the question ends. */
+    class Question(val id: Int, val name: String, val type: Int, val end: Int)
 
     /** The single question of a standard query, or null when [packet] is anything else. */
     fun question(packet: ByteArray, length: Int = packet.size): Question? {
@@ -44,7 +48,7 @@ internal object Dns {
         }
         if (at + 4 > length) return null
 
-        return Question(u16(packet, 0), labels.joinToString("."), at + 4)
+        return Question(u16(packet, 0), labels.joinToString("."), u16(packet, at), at + 4)
     }
 
     /** An answer to [query] that holds only its question and [rcode]. */

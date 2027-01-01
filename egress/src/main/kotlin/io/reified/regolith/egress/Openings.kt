@@ -134,8 +134,9 @@ internal object HttpHead {
         val host = hosts.singleOrNull()?.substringAfter(':')?.trim()?.let(::authorityHost) ?: return null
         val target = request[1]
 
-        if (target.contains("://")) {
-            val authority = target.substringAfter("://").substringBefore('/').substringBefore('?')
+        // a target that starts with a slash is a path, whatever address its query carries.
+        if (!target.startsWith('/') && target != "*") {
+            val authority = target.substringAfter("://", "").substringBefore('/').substringBefore('?')
             if (authorityHost(authority) != host) return null
         }
 

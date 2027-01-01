@@ -8,8 +8,8 @@ import java.net.InetSocketAddress
  * and printing [EgressTable.ACK] with its sequence once it is in force. The control plane holds the
  * other end of stdin, so when the server goes, every policy goes with it and so does the proxy.
  *
- * Stdout is the channel back: [EgressTable.READY], the acknowledgements, and one line per refusal,
- * which the server writes to its own log.
+ * Stdout is the channel back: [EgressTable.READY] and the acknowledgements, and nothing else. What a
+ * sandbox has a say in, the names it was refused, goes to stderr, which the server writes to its log.
  */
 fun runEgress(args: List<String>): Int {
     val options = options(args) ?: return usage()
@@ -21,7 +21,7 @@ fun runEgress(args: List<String>): Int {
     } ?: return usage()
     val config = EgressConfig(InetAddress.getByName(listen), ports[0], ports[1], ports[2], resolvers)
 
-    EgressProxy(config, ::say).use { proxy ->
+    EgressProxy(config, System.err::println).use { proxy ->
         proxy.start()
         say(EgressTable.READY)
         val input = System.`in`.bufferedReader()

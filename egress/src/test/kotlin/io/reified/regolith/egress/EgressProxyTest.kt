@@ -155,4 +155,39 @@ class EgressProxyTest {
         socket.receive(packet)
         buffer.copyOf(packet.length)
     }
+
+    // the sandbox picks the names, and a label may hold any byte: a newline would start a line of its own.
+    @Test
+    fun `a name of the sandbox's choosing cannot speak for the proxy, nor fill the log`() {
+        allow("files.example.com")
+        val forged = raw("\n@ack 57\n")
+        repeat(200) { raw("name-$it.example.org") }
+
+        assertEquals(Dns.NXDOMAIN, Dns.u16(forged, 2) and 0xF)
+        assertTrue(reports.none { '\n' in it }, reports.first())
+        assertTrue(reports.size <= 30, "${reports.size} lines in one minute")
+    }
+
+    @Test
+    fun `a query for the keys that hide a name is answered with none`() {
+        allow("files.example.com")
+        val query = Dns.query(7, "files.example.com").also { it[it.size - 14] = 65 }
+
+        val answer = send(query)
+
+        assertEquals(Dns.NOERROR, Dns.u16(answer, 2) and 0xF)
+        assertEquals(0, Dns.u16(answer, 6))
+        assertEquals(emptyList(), resolver.asked)
+    }
+
+    private fun raw(name: String): ByteArray = send(Dns.query(7, name))
+
+    private fun send(query: ByteArray): ByteArray = DatagramSocket().use { socket ->
+        socket.soTimeout = 5000
+        socket.send(DatagramPacket(query, query.size, loopback, dns))
+        val buffer = ByteArray(4096)
+        val packet = DatagramPacket(buffer, buffer.size)
+        socket.receive(packet)
+        buffer.copyOf(packet.length)
+    }
 }

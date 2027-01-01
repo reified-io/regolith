@@ -41,7 +41,7 @@ data class EgressConfig(
  * What it cannot see, it does not claim: past the opening, the bytes of a connection are not read, so
  * a server that routes by something inside TLS can still be asked for another site it serves.
  */
-class EgressProxy(private val config: EgressConfig, private val report: (String) -> Unit) : AutoCloseable {
+class EgressProxy(private val config: EgressConfig, report: (String) -> Unit) : AutoCloseable {
     @Volatile
     private var policy: Policy = Policy.NONE
 
@@ -49,7 +49,7 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
     private val open: MutableSet<Splice> = ConcurrentHashMap.newKeySet()
     private val connections = ConcurrentHashMap<String, AtomicInteger>()
     private val queries = ConcurrentHashMap<String, AtomicInteger>()
-    private val reported = ConcurrentHashMap<String, Long>()
+    private val refusals = Refusals(report)
     private val threads = Thread.ofVirtual().name("egress-", 0).factory()
     private val total = AtomicInteger()
 
@@ -148,10 +148,7 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
             }
         }
 
-        target.use {
-            it.getOutputStream().write(opening.bytes)
-            Splice(source, name, client, it).run()
-        }
+        target.use { Splice(source, name, client, it).run(opening.bytes) }
     }
 
     // a name is only as good as where it leads: one that resolves into refused space opens nothing.
@@ -229,22 +226,14 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
             refused(source, question.name.ifEmpty { "." }, "not allowed")
             return Dns.refusal(query, question, Dns.NXDOMAIN)
         }
+        // a client given these keys names only the front it goes through, which no rule here covers; without
+        // them it names the site, and is let through.
+        if (question.type in Dns.SERVICE_TYPES) return Dns.refusal(query, question, Dns.NOERROR)
 
         return upstream.forward(query, tcp) ?: Dns.refusal(query, question, Dns.SERVFAIL)
     }
 
-    // once a minute per sandbox and name: a resolver asks again and again, and so do agents. the sandbox
-    // is part of the key, since an address passes to the next sandbox while the old one is still counted.
-    private fun refused(source: String, name: String, why: String) {
-        val now = System.nanoTime()
-        val sandbox = policy.sandbox(source)
-        var due = false
-        if (reported.size > MAX_REPORTED) reported.clear()
-        reported.compute("$sandbox $source $name") { _, last ->
-            if (last == null || now - last >= REPORT_NANOS) now.also { due = true } else last
-        }
-        if (due) report("Refused: sandbox=[$sandbox] source=[$source] name=[$name] reason=[$why]")
-    }
+    private fun refused(source: String, name: String, why: String) = refusals.add(policy.sandbox(source), source, name, why)
 
     private sealed interface Reached {
         class Open(val socket: Socket) : Reached
@@ -261,12 +250,20 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
         @Volatile
         private var active = System.nanoTime()
 
-        fun run() {
+        fun run(opening: ByteArray) {
             open += this
 
             try {
                 // a table may have arrived between the check and joining the open set.
                 if (!policy.allows(source, name)) return
+                // inside the set, so a change of policy ends this write too, and to a deadline: a server that
+                // takes nothing would otherwise hold the connection, and its sandbox's share, for good.
+                val deadline = deadlines.schedule(::close, OPENING_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+                try {
+                    upstream.getOutputStream().write(opening)
+                } finally {
+                    deadline.cancel(false)
+                }
                 val back = threads.newThread { pump(upstream, client) }
                 back.start()
                 pump(client, upstream)
@@ -326,8 +323,7 @@ class EgressProxy(private val config: EgressConfig, private val report: (String)
         const val TICK_MS = 30_000
         const val IDLE_NANOS = 10L * 60 * 1_000_000_000
         const val BUFFER_BYTES = 16 * 1024
-        const val REPORT_NANOS = 60L * 1_000_000_000
-        const val MAX_REPORTED = 10_000
+
         const val UNRECOGNIZED_NAME = 112
         const val INTERNAL_ERROR = 80
 
