@@ -13,8 +13,12 @@ on:
       - buildSrc/**
       - compose.pages.yaml
       - compose.yaml
+      - detekt.yml
+      - egress/build.gradle.kts
+      - egress/src/main/**
       - gradle.properties
       - gradle/**
+      - gradlew
       - images/**
       - pages/build.gradle.kts
       - pages/src/main/**
@@ -36,8 +40,12 @@ on:
       - buildSrc/**
       - compose.pages.yaml
       - compose.yaml
+      - detekt.yml
+      - egress/build.gradle.kts
+      - egress/src/main/**
       - gradle.properties
       - gradle/**
+      - gradlew
       - images/**
       - pages/build.gradle.kts
       - pages/src/main/**
@@ -111,9 +119,34 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
 
+  # a server looks for the sandbox image of the version its build carries, so images under a tag that says
+  # another version are ones it never asks for. `latest` belongs to the highest version there is, which a
+  # fix released for an older line is not.
+  version:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      latest: ${{ steps.check.outputs.latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: check
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(sed -n 's/^version=//p' gradle.properties)"
+          if [ "$version" != "$TAG" ]; then
+            echo "gradle.properties says $version, the release tag says $TAG" >&2
+            exit 1
+          fi
+          highest="$(git tag --list | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          if [ "$TAG" = "$highest" ]; then echo "latest=true" >> "$GITHUB_OUTPUT"; else echo "latest=false" >> "$GITHUB_OUTPUT"; fi
+
   publish:
     if: github.event_name == 'release'
-    needs: compose
+    needs: [compose, version]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -162,7 +195,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}},enable=${{ matrix.moving_tags }}
-            type=raw,value=latest,enable=${{ matrix.moving_tags && github.event.release.prerelease == false }}
+            type=raw,value=latest,enable=${{ matrix.moving_tags && needs.version.outputs.latest == 'true' && github.event.release.prerelease == false }}
       - id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
