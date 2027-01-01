@@ -49,8 +49,9 @@ class HomeDisks(
     override suspend fun open(sandbox: SandboxId, sizeMb: Int): HomeMount {
         val disk = diskVolume(sandbox)
         val home = homeVolume(sandbox)
-        // a mount volume only names a device, which may be stale after a restart; it is always recreated.
-        docker.run(listOf("volume", "rm", "--force", home))
+        // a mount volume only names a device, which may be stale after a restart; it is always recreated. one
+        // that stays would be handed back by the create below, naming a device that is another home by now.
+        docker.run(listOf("volume", "rm", "--force", home)).requireOk("Removing stale home mount volume $home")
 
         createDisk(sandbox)
         val device = allocating(sizeMb.toLong()) { reserve -> helper(disk, "prepare", sizeMb.toString(), reserve.toString()) }
@@ -66,6 +67,9 @@ class HomeDisks(
                 home,
             ),
         ).requireOk("Creating home mount volume $home")
+        // docker answers a create for a name that exists with the volume there is, whatever was asked for.
+        val named = docker.run(listOf("volume", "inspect", "--format", "{{index .Options \"device\"}}", home)).requireOk("Inspecting $home").text.trim()
+        check(named == device) { "Volume $home names `$named` instead of the home's device $device" }
 
         return HomeMount(home, device)
     }
@@ -176,7 +180,14 @@ class HomeDisks(
         }
     }
 
-    private suspend fun exists(volume: String): Boolean = docker.run(listOf("volume", "inspect", volume)).ok
+    /** Only docker saying there is none means there is none: a home is never forgotten because a check failed. */
+    private suspend fun exists(volume: String): Boolean {
+        val result = docker.run(listOf("volume", "inspect", volume))
+        if (!result.ok && "no such volume" in result.stderr.lowercase()) return false
+        result.requireOk("Inspecting volume $volume")
+
+        return true
+    }
 
     /** Refuses to touch a volume this namespace did not create: a sandbox collision must never destroy a stranger's data. */
     private suspend fun requireOwned(volume: String, role: String) {

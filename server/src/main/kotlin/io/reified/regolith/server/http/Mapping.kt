@@ -38,6 +38,7 @@ import io.reified.regolith.server.domain.ImageCatalog
 import io.reified.regolith.server.domain.ImagePolicy
 import io.reified.regolith.server.domain.Lifecycle
 import io.reified.regolith.server.domain.NetworkPolicy
+import io.reified.regolith.server.domain.PlatformFloor
 import io.reified.regolith.server.domain.RegolithError
 import io.reified.regolith.server.domain.Resources
 import io.reified.regolith.server.domain.Sandbox
@@ -133,7 +134,9 @@ internal fun WireNetworkPolicy.toDomain(): NetworkPolicy {
         NetworkMode.NONE -> NetworkPolicy.None
         NetworkMode.ALLOWLIST -> {
             requireValid(allow.all { (it.cidr == null) != (it.domain == null) }) { "Each allowed destination sets exactly one of cidr and domain" }
-            NetworkPolicy.Allowlist(allow.mapNotNull { it.cidr?.let(Cidr::parse) }, allow.mapNotNull { it.domain?.let(DomainRule::parse) })
+            val cidrs = allow.mapNotNull { it.cidr?.let(Cidr::parse) }
+            cidrs.firstOrNull(PlatformFloor::refuses)?.let { throw RegolithError.Invalid("$it is never reachable from a sandbox") }
+            NetworkPolicy.Allowlist(cidrs, allow.mapNotNull { it.domain?.let(DomainRule::parse) })
         }
     }
 }
@@ -269,6 +272,7 @@ internal fun ServerConfig.Limits.toWire(images: List<String>) = ServerLimits(
     maxLabels = maxLabels,
     unattendedCpuSeconds = unattendedCpu.inWholeSeconds.toInt(),
     maxSnapshots = maxSnapshots,
+    maxExecsPerSandbox = maxExecsPerSandbox,
 )
 
 /** A published site as the API reports it, with the term the control plane keeps for it. */

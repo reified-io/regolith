@@ -5,6 +5,9 @@ import io.reified.regolith.egress.EgressSandbox
 import io.reified.regolith.egress.EgressTable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
@@ -14,8 +17,9 @@ import kotlin.time.Duration.Companion.seconds
 
 /**
  * The running egress proxy, driven over its stdin. Every table goes in whole and counts as in force only
- * once the proxy has acknowledged it; what else the proxy prints is a refusal, which goes to this server's
- * log. When the proxy exits, everything still waiting on it fails at once.
+ * once the proxy has acknowledged it on its stdout, which carries nothing else; its stderr is for people, the
+ * refusals among them, and goes to this server's log. When the proxy exits, everything still waiting on it
+ * fails at once.
  */
 internal class EgressProcess(private val process: Process) {
     private val ready = CompletableDeferred<Unit>()
@@ -37,7 +41,7 @@ internal class EgressProcess(private val process: Process) {
         }
         thread(isDaemon = true, name = "egress-err") {
             try {
-                process.errorStream.bufferedReader().forEachLine { log.warn { "Egress proxy: $it" } }
+                process.errorStream.bufferedReader().forEachLine { log.info { "Egress proxy: $it" } }
             } catch (_: IOException) {
             }
         }
@@ -48,7 +52,7 @@ internal class EgressProcess(private val process: Process) {
         withTimeoutOrNull(READY_TIMEOUT) { ready.await() } ?: error("The egress proxy did not start within $READY_TIMEOUT")
     }
 
-    /** Sends the next table and returns once the proxy has it in force. */
+    /** Sends the next table and returns once the proxy has it in force; throws when it does not take it. */
     suspend fun push(refused: List<String>, sandboxes: Map<String, EgressSandbox>) {
         check(alive) { "The egress proxy is not running" }
         val table = EgressTable(++seq, refused, sandboxes)
@@ -56,9 +60,19 @@ internal class EgressProcess(private val process: Process) {
 
         try {
             withContext(Dispatchers.IO) {
-                input.write(table.encode())
-                input.newLine()
-                input.flush()
+                // a proxy that stopped reading blocks the write once the pipe is full, and only its end unblocks it:
+                // not the end of this call, so the deadline holds whatever becomes of that.
+                val deadline = launch(NonCancellable + Dispatchers.Default) {
+                    delay(ACK_TIMEOUT)
+                    process.destroyForcibly()
+                }
+                try {
+                    input.write(table.encode())
+                    input.newLine()
+                    input.flush()
+                } finally {
+                    deadline.cancel()
+                }
             }
             withTimeoutOrNull(ACK_TIMEOUT) { ack.await() } ?: error("The egress proxy did not take its table within $ACK_TIMEOUT")
         } finally {
@@ -75,7 +89,7 @@ internal class EgressProcess(private val process: Process) {
         when {
             line == EgressTable.READY -> ready.complete(Unit)
             line.startsWith(EgressTable.ACK) -> line.removePrefix(EgressTable.ACK).toLongOrNull()?.let { acks[it]?.complete(Unit) }
-            else -> log.info { "Egress proxy: $line" }
+            else -> log.warn { "Egress proxy said what it should not: ${line.take(MAX_LINE)}" }
         }
     }
 
@@ -83,5 +97,6 @@ internal class EgressProcess(private val process: Process) {
         val log = KotlinLogging.logger {}
         val READY_TIMEOUT = 60.seconds
         val ACK_TIMEOUT = 10.seconds
+        const val MAX_LINE = 200
     }
 }

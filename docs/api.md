@@ -103,14 +103,15 @@ problem; `detail` explains this occurrence, for people.
 | 400 | `invalid_request` | A malformed body, an invalid value, or a value outside a limit |
 | 401 | `unauthorized` | Missing or wrong token |
 | 404 | `not_found` | No such sandbox, exec, file, published site or endpoint |
-| 409 | `conflict` | The request contradicts current state: stdin already closed, a directory not empty |
+| 405 | `invalid_request` | The endpoint has no such method |
+| 409 | `conflict` | The request contradicts current state: stdin already closed, a directory not empty, a tracked image the server no longer offers |
 | 409 | `busy` | The sandbox already runs as many commands as allowed |
-| 413 | `payload_too_large` | A body, file or output beyond its limit |
+| 413 | `payload_too_large` | A body, file or site beyond its limit |
 | 507 | `insufficient_storage` | The disk a file is written to is full, usually the sandbox's home |
 | 500 | `internal` | A server fault, logged on the server |
 | 501 | `not_implemented` | A capability this server does not have |
 | 503 | `capacity_exhausted` | Every session slot is busy; retry after `Retry-After` |
-| 503 | `unavailable` | A health check is failing, or the session ended under the request |
+| 503 | `unavailable` | A health check is failing, the host has no room for a home, the pages role or Docker does not answer, a transfer stopped moving, or the session ended under the request |
 
 ## Server
 
@@ -132,8 +133,8 @@ No token. Answers `200` when every check passes and `503` when one fails, with t
 
 ### `GET /v1/info`
 
-What the server runs, what a new sandbox gets, and every limit. Clients read limits here instead of
-hard-coding them.
+What the server runs, what a new sandbox gets, and every limit an operator sets. Clients read limits
+here instead of hard-coding them.
 
 ```json
 {
@@ -160,7 +161,8 @@ hard-coding them.
     "maxOutputBytes": 8388608,
     "maxLabels": 32,
     "unattendedCpuSeconds": 600,
-    "maxSnapshots": 5
+    "maxSnapshots": 5,
+    "maxExecsPerSandbox": 8
   },
   "publishing": false
 }
@@ -174,6 +176,17 @@ run nothing else.
 `not_implemented`, and a client can leave publishing out of what it offers instead of trying.
 `defaults.siteDays` is the term a site gets, counted from a publish that names none, and
 `limits.maxSiteDays` how far from now a term may reach — see [Publishing](#publishing).
+
+Some bounds are the same on every server, and a value outside one is `invalid_request`:
+
+| What | Bound |
+|---|---|
+| `cpus`, `memoryMb`, `homeMb` | At least 0.01, 128 and 256 |
+| `idleStopSeconds`, `maxSessionSeconds` | At least 30 and 60, and the first no longer than the second |
+| `env` | 128 variables, each value up to 4,096 characters |
+| `labels` | Keys of up to 63 lowercase letters, digits and `._/-`; values up to 256 characters |
+| `shell`, `argv` | 64,000 characters in all, and 128 KiB in one argument |
+| A JSON body | 1 MiB; a larger one is `payload_too_large` |
 
 ### `GET /llms.txt`
 
@@ -228,12 +241,12 @@ The body may be empty; whatever it leaves out takes the default from `GET /v1/in
   `network` is a [network policy](#network-policy). `resources` can be raised later with
   [`PATCH`](#patch-v1sandboxesid), the home only upward.
 - `lifecycle.retainDays: 0` makes the sandbox ephemeral: the lifecycle sweep deletes it once no
-  session runs and `idleStopSeconds` have passed since it was last used — right after an idle stop,
-  and up to that window after an explicit `stop`, so one created just before its first command is
-  not swept in between. A sandbox with a published site keeps its record while the site is up;
+  session runs and `idleStopSeconds` have passed since the last work in it ended — right after an
+  idle stop, and up to that window after an explicit `stop`, so one created just before its first
+  command is not swept in between. A sandbox with a published site keeps its record while the site is up;
   retention then takes only its home.
-- `env` applies to every command. Everything in the sandbox can read it, so it is no place for
-  secrets. The server adds `REGOLITH_MEMORY_MB`, `REGOLITH_CPUS` and `REGOLITH_HOME_MB`, since `free`
+- `env` applies to every command, as it was when the command's session started. Everything in the
+  sandbox can read it, so it is no place for secrets. The server adds `REGOLITH_MEMORY_MB`, `REGOLITH_CPUS` and `REGOLITH_HOME_MB`, since `free`
   and `nproc` inside a container report the whole machine rather than the sandbox's own share. Names
   starting with `REGOLITH_` are the server's, and an `env` that sets one is `invalid_request`.
 - `labels` are yours to choose; `GET /v1/sandboxes` filters by them.
@@ -261,15 +274,18 @@ The response is a `SandboxInfo`:
   "lastSessionEnd": {"reason": "idle", "at": "2026-09-13T11:40:00Z"},
   "createdAt": "2026-09-01T09:30:00Z",
   "lastUsedAt": "2026-09-13T12:04:10Z",
-  "deleteAfter": "2026-10-13T12:04:10Z",
-  "homeReleasedAt": null
+  "deleteAfter": "2026-10-13T12:04:10Z"
 }
 ```
 
 - `state` is `stopped` or `running`. `session` is present only while there is one.
 - `image` is the exact reference the sandbox's next session runs, `session.image` the one the
   running session started on, and `imagePolicy` the rule that picked them. The first two differ, as
-  above, when the server has been offered a newer image since that session started.
+  above, when the server has been offered a newer image since that session started. `image` is absent
+  when the sandbox tracks a repository the server no longer offers: its next session does not start,
+  and answers `conflict`, until `PATCH` gives it another `imagePolicy`.
+- `lastUsedAt` is when the sandbox was last asked for something or, once its session has ended, when the
+  last work in it did.
 - `deleteAfter` is when retention deletes the sandbox, unless it is used before then. While the
   sandbox has a [site](#publishing) up, retention takes only its home at that time: the address was
   handed to people who never touch the sandbox, so the record stays for as long as the site, which
@@ -338,7 +354,7 @@ last page.
 
 Changes `alias`, `imagePolicy`, `network`, `lifecycle`, `env`, `labels` or `resources`; fields left
 out stay as they are, and so does any field of `resources` left out. An alias another sandbox holds is
-refused, and moving one here leaves that sandbox with no alias to be found by.
+`invalid_request`.
 
 ```json
 {"network": {"mode": "none"}}
@@ -455,7 +471,8 @@ Answers `{"snapshots": [...]}`, oldest first.
 Replaces the home with a copy of the snapshot, stopping a running session first, and answers
 `SandboxInfo`. Everything written since the snapshot was taken is gone; the snapshot stays, to be
 restored again. The home takes the size it had then, and grows back to the sandbox's `homeMb` at the
-next session.
+next session. A snapshot of a home larger than that raises `homeMb` to its size, since a home never
+shrinks.
 
 ### `DELETE /v1/sandboxes/{id}/snapshots/{snapshot}`
 
@@ -623,21 +640,25 @@ Either way:
   in the order the server read them, which can differ slightly from the order they were written.
 - Output beyond the server's cap (`maxOutputBytes`) is dropped from the middle. The log keeps its
   start and, once the exec finishes, a `gap` frame with `droppedBytes` followed by the last part.
-  `outputTruncated` is true from the moment that happens.
+  `outputTruncated` is true from the moment the log stops taking output in order, and false again at the
+  end if nothing had to be dropped after all. It is also true when the server could not write the log,
+  which then just ends early.
 - Text is UTF-8; malformed bytes arrive as U+FFFD.
 
 ### `POST /v1/sandboxes/{id}/execs/{exec}/stdin`
 
 Raw bytes for the command's stdin, up to 1 MiB per request; `?close=true` closes stdin after
-writing. Answers `204`, or `409 conflict` when the exec was started without stdin, has finished, or
-its stdin is already closed.
+writing. Answers `204`, `404 not_found` for an exec that does not exist, or `409 conflict` when it was
+started without stdin, has finished, or its stdin is already closed.
 
 ### `POST /v1/sandboxes/{id}/execs/{exec}/cancel`
 
 Sends SIGTERM to every process the exec started, detached ones included, then SIGKILL after five
 seconds. Returns at once with `ExecInfo`; canceling a finished exec changes nothing.
 
-A process that cleared its own environment escapes the signal. `stop` ends everything.
+A command that ends on SIGTERM is `canceled` at once, and what it left running gets the SIGKILL
+afterward. A process that cleared its own environment escapes both signals: the exec ends `canceled` all
+the same, ten seconds later, and the process runs on until the session ends. `stop` ends everything.
 
 The signal is delivered by a process started inside the session, so when not even that can start —
 the session's process limit is full — cancel stops the session instead, as a timeout does. The exec
@@ -701,7 +722,9 @@ check first and delete files to make it.
 
 A write outside what the sandbox user can write — the root of a sandbox is read-only, so that is
 everything but the home and `/tmp` — is refused with `invalid_request`. A write lands only once its
-whole body has arrived: a failed upload leaves the file as it was. A home is a fixed-size disk, and
+whole body has arrived: a failed upload leaves the file as it was, and a body shorter than its
+`Content-Length` is a failed one. A transfer in which nothing moves for a minute on the sandbox's side is
+stopped and is `unavailable`. A home is a fixed-size disk, and
 a write it has no room for is refused with `insufficient_storage`; deleting files makes room, while
 a larger `payload_too_large` limit would not.
 
@@ -758,6 +781,8 @@ stops, and the site stays exactly as it was published.
 - The files are read as the sandbox user, so the snapshot holds exactly what a command could read.
   A file or directory whose name starts with a dot fails the whole publish with `invalid_request`.
   Symlinks are left behind, not followed.
+- A first publish that fails takes down whatever it may have put up, as long as the pages role answers; one
+  that updates a site leaves the release that was there, or the new one whole.
 - A sandbox has one site, and a site belongs to one sandbox: there is no name to collide over, and
   nothing can replace a site it did not publish.
 - A site lives until its term, a takedown or deleting the sandbox, whichever comes first. A site

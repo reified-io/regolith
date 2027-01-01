@@ -28,10 +28,10 @@ data class SandboxNetwork(val name: String, val bridge: String, val subnet: Stri
 data class HomeMount(val volume: String, val device: String? = null)
 
 /**
- * A started session's container and its address on [SandboxNetwork]; the address is null while the
- * session is detached from every network, which is what the `none` policy means.
+ * A started session's address on [SandboxNetwork], or null while the session is detached from every
+ * network, which is what the `none` policy means.
  */
-data class SessionHandle(val container: String, val address: String?)
+data class SessionHandle(val address: String?)
 
 data class ExecSpec(
     val id: ExecId,
@@ -77,9 +77,15 @@ interface SandboxRuntime {
     /**
      * Starts the session on [image], attached to the sandbox network, or detached when its policy is
      * `none`. The image is the one the sandbox's choice resolved to, which is whatever the server
-     * offers for it now.
+     * offers for it now. A start that fails may leave a container behind, which the caller removes with
+     * [stopSession].
      */
     suspend fun startSession(sandbox: Sandbox, home: HomeMount, image: String): SessionHandle
+
+    /** Suspends every process of a running session, until [thaw]. */
+    suspend fun freeze(sandbox: SandboxId)
+
+    suspend fun thaw(sandbox: SandboxId)
 
     /** Attaches a running session to the sandbox network and returns its new address. */
     suspend fun attachNetwork(sandbox: SandboxId): String
@@ -279,6 +285,12 @@ interface NetworkEnforcer {
      */
     suspend fun apply(sandbox: SandboxId, address: String, policy: NetworkPolicy.Attached)
 
+    /**
+     * Replaces the policy of a sandbox on the address it has. Throws when that address is not its own any more:
+     * its container has exited, and another session was given the address since.
+     */
+    suspend fun change(sandbox: SandboxId, policy: NetworkPolicy.Attached)
+
     suspend fun release(sandbox: SandboxId)
 }
 
@@ -293,10 +305,28 @@ interface StateStore {
 
     suspend fun execs(sandbox: SandboxId): List<Exec>
 
+    /** One exec's record, or null when there is none. */
+    suspend fun exec(sandbox: SandboxId, id: ExecId): Exec?
+
     /** Writes an exec record; one whose sandbox has no record any more is dropped. */
     suspend fun save(exec: Exec)
 
     suspend fun deleteExec(sandbox: SandboxId, id: ExecId)
 
     fun outputFile(sandbox: SandboxId, id: ExecId): Path
+
+    /**
+     * Notes that [copy] is being made, before any record names it, until [settled]. A server that dies in between
+     * finds the note at its next start, and knows what is there for an unfinished copy rather than somebody's
+     * files.
+     */
+    suspend fun making(copy: UnfinishedCopy)
+
+    /** Takes the note back: a record names the copy, or the copy is gone again. */
+    suspend fun settled(copy: UnfinishedCopy)
+
+    suspend fun unfinished(): List<UnfinishedCopy>
 }
+
+/** A copy no record names yet: [snapshot] of the sandbox's home, or the home itself when there is none. */
+data class UnfinishedCopy(val sandbox: SandboxId, val snapshot: SnapshotId? = null)

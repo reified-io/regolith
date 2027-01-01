@@ -10,7 +10,9 @@ import io.reified.regolith.server.ports.NetworkEnforcer
 import io.reified.regolith.server.ports.SandboxNetwork
 import io.reified.regolith.server.ports.SandboxRuntime
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 /**
@@ -44,13 +46,10 @@ class Sweeper(
                 stopAgain(id, session, reason)
                 continue
             }
-            if (execs.endIfExited(id, session)) continue
-            if (now >= session.expiresAt) {
-                if (sandboxes.stopSession(id, session, StopReason.SESSION_EXPIRED)) log.info { "Session reached its maximum lifetime: sandbox=[$id]" }
-            } else if (!session.busy && idle(id, session, now)) {
-                // the idle window is read again under the lock, where a change to it is already in the record.
-                sandboxes.stopSession(id, session, StopReason.IDLE) { !it.busy && idle(id, it, clock.now()) }
-            }
+            // each bounded on its own: a daemon slow to say whether a container runs must not keep one that is past
+            // its time from being stopped.
+            if (withTimeoutOrNull(LOCK_WAIT) { execs.endIfExited(id, session) } == true) continue
+            withTimeoutOrNull(LOCK_WAIT) { endIfDue(id, session, now) }
         }
 
         // without a pages role nothing can be taken down, and saying so every tick would say nothing new
@@ -65,6 +64,17 @@ class Sweeper(
             if (sessions.get(sandbox.id) != null || now < sandbox.deleteAfter) continue
             if (sandbox.site == null || sandbox.homeReleasedAt == null) retain(sandbox)
         }
+
+        execs.recordPending()
+    }
+
+    private suspend fun endIfDue(id: SandboxId, session: Sessions.Session, now: Instant) {
+        if (now >= session.expiresAt) {
+            if (sandboxes.stopSession(id, session, StopReason.SESSION_EXPIRED)) log.info { "Session reached its maximum lifetime: sandbox=[$id]" }
+        } else if (!session.busy && idle(id, session, now)) {
+            // the idle window is read again under the lock, where a change to it is already in the record.
+            sandboxes.stopSession(id, session, StopReason.IDLE) { !it.busy && idle(id, it, clock.now()) }
+        }
     }
 
     private fun idle(id: SandboxId, session: Sessions.Session, now: Instant): Boolean {
@@ -75,7 +85,7 @@ class Sweeper(
 
     private suspend fun stopAgain(id: SandboxId, session: Sessions.Session, reason: StopReason) {
         try {
-            if (sandboxes.stopSession(id, session, reason)) log.info { "Session stopped on a later try: sandbox=[$id] reason=[$reason]" }
+            if (withTimeoutOrNull(LOCK_WAIT) { sandboxes.stopSession(id, session, reason) } == true) log.info { "Session stopped on a later try: sandbox=[$id] reason=[$reason]" }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -86,7 +96,7 @@ class Sweeper(
     // a home that cannot be taken apart stays for the next tick; the sandboxes after it are still swept.
     private suspend fun retain(sandbox: Sandbox) {
         try {
-            sandboxes.applyRetention(sandbox.id)
+            withTimeoutOrNull(LOCK_WAIT) { sandboxes.applyRetention(sandbox.id) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: RegolithError.NotFound) {
@@ -102,7 +112,7 @@ class Sweeper(
     // tries again, and the rest of the sweep goes on meanwhile.
     private suspend fun expire(sandbox: Sandbox) {
         try {
-            sites.expire(sandbox.id)
+            withTimeoutOrNull(LOCK_WAIT) { sites.expire(sandbox.id) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -112,6 +122,9 @@ class Sweeper(
 
     private companion object {
         val log = KotlinLogging.logger {}
+
+        // a sandbox can be held for as long as a copy of its home takes, and the others are not to wait for it.
+        val LOCK_WAIT = 30.seconds
     }
 }
 
@@ -164,7 +177,7 @@ class NetworkGuard(
             return
         }
         latched = true
-        health.report(Health.NETWORK, ok = false, detail = "The network policy could not be restored; sandboxes are stopped")
+        health.report(Health.NETWORK, ok = false, detail = "The network floor could not be restored; no sandbox runs until what the server's log names is fixed and the server restarted")
         log.error { "Network policy not restorable; sandboxes are stopped until the server is restarted" }
     }
 

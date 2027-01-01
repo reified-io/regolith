@@ -123,7 +123,7 @@ class DomainTest {
         // a repository the server stopped offering strands its sandboxes until an operator moves them.
         val elsewhere = ImageCatalog("ghcr.io/example/other:1", listOf("ghcr.io/example/other:1"))
         assertNull(elsewhere.resolveOrNull(tracked))
-        assertFailsWith<RegolithError.Unavailable> { elsewhere.resolve(tracked) }
+        assertFailsWith<RegolithError.Conflict> { elsewhere.resolve(tracked) }
         assertFailsWith<IllegalStateException> { ImageCatalog(old.default, listOf(old.default, new.default)) }
     }
 

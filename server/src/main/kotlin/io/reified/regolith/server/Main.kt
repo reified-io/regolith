@@ -38,14 +38,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.system.exitProcess
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 private val log = KotlinLogging.logger {}
+
+/** How long a shutdown waits for the commands it ended to be recorded. */
+private val SETTLE = 15.seconds
 
 private const val USAGE = """usage: server [serve | pages | doctor | orphans [adopt | delete]]
 
@@ -55,6 +61,8 @@ private const val USAGE = """usage: server [serve | pages | doctor | orphans [ad
   orphans          list homes and sites no sandbox record claims, beside a running server or not
   orphans adopt    give each orphaned home a record again, keeping its files
   orphans delete   delete orphaned homes with their files, and take orphaned sites down
+  orphans delete all
+                   the same on a state directory that records no sandbox at all
   egress ...       the egress proxy behind domain rules, which the server runs itself
 
 Adopting and deleting take the state lock, so they need the server stopped; the rest do not.
@@ -69,7 +77,10 @@ fun main(args: Array<String>) {
         emptyList<String>(), listOf("serve") -> serve(serverConfig())
         listOf("pages") -> runPages(configured("pages") { PagesConfig.fromEnvironment() })
         listOf("doctor") -> exitProcess(doctor(serverConfig()))
-        listOf("orphans"), listOf("orphans", "adopt"), listOf("orphans", "delete") -> exitProcess(orphans(serverConfig(), args.getOrNull(1)))
+        listOf("orphans") -> exitProcess(listOrphans(serverConfig()))
+        listOf("orphans", "adopt") -> exitProcess(resolveOrphans(serverConfig(), adopt = true))
+        listOf("orphans", "delete") -> exitProcess(resolveOrphans(serverConfig(), adopt = false))
+        listOf("orphans", "delete", "all") -> exitProcess(resolveOrphans(serverConfig(), adopt = false, all = true))
         else -> {
             System.err.println(USAGE)
             exitProcess(2)
@@ -104,9 +115,9 @@ private class Application(val config: ServerConfig, val store: FileStateStore) {
     val sandboxes = Sandboxes(store, sessions, homes, publisher, config, clock)
     val execs = Execs(store, sandboxes, runtime, config, clock, scope)
     val files = SandboxFiles(sandboxes, runtime, config)
-    val orphans = OrphanHomes(sandboxes, homes)
+    val orphans = OrphanHomes(sandboxes, homes, store)
     val orphanSites = OrphanSites(publisher)
-    val sites = SitePublishing(sandboxes, runtime, config, publisher, clock)
+    val sites = SitePublishing(sandboxes, runtime, config, publisher, health, clock)
 }
 
 /*
@@ -123,10 +134,14 @@ private fun serve(config: ServerConfig) {
 
     startOrExit(app) {
         app.sandboxes.load()
+        // ahead of anything that touches a container: a server started by mistake on an empty state directory
+        // finds another's homes here, and must not have ended that one's sessions by then.
+        app.orphans.requireNone()
         app.execs.recover(app.sandboxes.all())
+        app.sites.recover()
         val network = app.runtime.initialize()
         app.homes.recover()
-        app.orphans.requireNone()
+        app.orphans.dropUnfinished()
         networkGuard.install(network)
         storageGuard.tick()
     }
@@ -144,8 +159,12 @@ private fun serve(config: ServerConfig) {
         Thread {
             log.info { "Regolith stopping" }
             server.stop(gracePeriodMillis = 1_000, timeoutMillis = 5_000)
-            runBlocking { app.sandboxes.stopAll(StopReason.SERVER_RESTARTED) }
-            app.scope.cancel()
+            runBlocking {
+                app.sandboxes.stopAll(StopReason.SERVER_RESTARTED)
+                // the commands that ended with their sessions write how before the state is let go of.
+                withTimeoutOrNull(SETTLE) { app.execs.awaitIdle() }
+                app.scope.coroutineContext.job.cancelAndJoin()
+            }
             app.store.close()
         },
     )
@@ -177,8 +196,6 @@ private fun doctor(config: ServerConfig): Int {
     return Doctor.exitCode(checks)
 }
 
-private fun orphans(config: ServerConfig, action: String?): Int =
-    if (action == null) listOrphans(config) else resolveOrphans(config, action)
 
 /**
  * Lists orphaned homes and sites the way `doctor` reads them — records off disk, no state lock — so an
@@ -190,8 +207,8 @@ private fun listOrphans(config: ServerConfig): Int = try {
         val helpers = Helpers(Helpers.resolveImage(docker, config.helperImage), config.namespace)
         val homes = HomeDisks(docker, helpers, config.namespace, config.stateDir, reserveMb = config.minFreeMb)
         val recorded = FileStateStore.recorded(config.stateDir)
-        val ids = recorded.map { it.id.value }.toSet()
-        val found = homes.list().filterNot { it.value in ids }.sortedBy { it.value }
+        val known = (recorded.map { it.id } + FileStateStore.unfinished(config.stateDir).filter { it.snapshot == null }.map { it.sandbox }).toSet()
+        val found = homes.list().filterNot { it in known }.sortedBy { it.value }
         val unrecognized = homes.unrecognized().sorted()
         val sites = config.pagesUrl?.let { url ->
             PagesPublisher(url, checkNotNull(config.pagesToken)).use { OrphanSites(it).find(recorded.mapNotNull { it.site?.label?.value }.toSet()) }
@@ -209,20 +226,34 @@ private fun listOrphans(config: ServerConfig): Int = try {
     1
 }
 
-/** Adopts or deletes orphaned homes and takes orphaned sites down, which writes records: it takes the lock the server holds. */
-private fun resolveOrphans(config: ServerConfig, action: String): Int {
+/**
+ * Adopts or deletes orphaned homes and takes orphaned sites down, which writes records: it takes the lock the
+ * server holds. That lock is the state directory's, though, and a wrong directory has one of its own, where
+ * every home there is looks orphaned: so nothing is done while sessions of the namespace run, and deleting
+ * everything has to be asked for by that name.
+ */
+private fun resolveOrphans(config: ServerConfig, adopt: Boolean, all: Boolean = false): Int {
     val app = open(config)
 
     return try {
         runBlocking {
             app.sandboxes.load()
-            when (action) {
-                "adopt" -> app.orphans.adopt().forEach { println("adopted  ${it.id}  ${it.resources.homeMb} MB") }
-                else -> {
-                    app.orphans.delete().forEach { println("deleted  $it") }
-                    app.orphanSites.delete(app.sandboxes.all().mapNotNull { it.site?.label?.value }.toSet()).forEach { println("taken down  $it") }
-                }
+            val running = app.runtime.leftovers()
+            check(running == 0) {
+                "$running sessions of namespace `${config.namespace}` are running: stop the server they belong to, or remove what a killed one left " +
+                    "with `docker rm --force \$(docker ps --all --quiet --filter label=${ContainerSpec.LABEL_PREFIX}.namespace=${config.namespace})`"
             }
+            if (adopt) {
+                app.orphans.adopt().forEach { println("adopted  ${it.id}  ${it.resources.homeMb} MB") }
+                return@runBlocking
+            }
+            val claimed = app.sandboxes.all().mapNotNull { it.site?.label?.value }.toSet()
+            check(all || app.sandboxes.all().isNotEmpty() || (app.orphans.find().isEmpty() && app.orphanSites.find(claimed).isEmpty())) {
+                "${config.stateDir} records no sandbox, so every home of this namespace would be deleted and every site taken down. If that is the " +
+                    "right state directory and its records are gone for good, run `orphans delete all`; `orphans adopt` keeps the files instead"
+            }
+            app.orphans.delete().forEach { println("deleted  $it") }
+            app.orphanSites.delete(claimed).forEach { println("taken down  $it") }
         }
         0
     } catch (e: Exception) {

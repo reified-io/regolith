@@ -31,6 +31,7 @@ internal object TarSnapshot {
     private const val PREFIX_BYTES = 155
     private const val MAX_NAME_BYTES = 4096
     private const val COPY_CHUNK = 64 * 1024
+    private const val MAX_TRAILER = 1024 * 1024
 
     private const val REGULAR = '0'.code.toByte()
     private const val REGULAR_OLD: Byte = 0
@@ -52,7 +53,7 @@ internal object TarSnapshot {
 
         while (true) {
             if (!readBlock(input, header)) throw EOFException("The archive ended without its end-of-archive blocks")
-            if (header.all { it == 0.toByte() }) return
+            if (header.all { it == 0.toByte() }) return drain(input)
             val size = octal(header, 124, 12)
 
             when (header[156]) {
@@ -73,6 +74,21 @@ internal object TarSnapshot {
                 }
             }
             skip(input, padding(size))
+        }
+    }
+
+    /**
+     * Reads what follows the end of the archive: tar fills its last record with empty blocks, and one whose
+     * pipe closes under it fails though everything was copied. Past that little, the writer is not tar.
+     */
+    private fun drain(input: InputStream) {
+        val buffer = ByteArray(COPY_CHUNK)
+        var left = MAX_TRAILER
+
+        while (left > 0) {
+            val read = input.read(buffer, 0, minOf(buffer.size, left))
+            if (read < 0) return
+            left -= read
         }
     }
 

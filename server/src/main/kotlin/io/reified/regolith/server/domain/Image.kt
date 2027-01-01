@@ -97,7 +97,7 @@ data class ImageCatalog(val default: String, val allowed: List<String>) {
     fun resolve(policy: ImagePolicy): String = when (policy) {
         ImagePolicy.Default -> default
         is ImagePolicy.Track -> offered(policy.repository)
-            ?: throw RegolithError.Unavailable("This server no longer offers an image of `${policy.repository}`")
+            ?: throw RegolithError.Conflict("This server no longer offers an image of `${policy.repository}`; give the sandbox another imagePolicy")
         is ImagePolicy.Pin -> policy.reference
     }
 

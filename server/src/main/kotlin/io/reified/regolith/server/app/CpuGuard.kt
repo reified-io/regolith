@@ -43,29 +43,43 @@ class CpuGuard(
         misses.keys.retainAll(live.keys)
 
         for ((id, session) in live) {
-            // taken before the counter: activity that ends while it is read then marks the next interval too.
-            val now = clock.now()
-            val micros = try {
-                runtime.cpuMicros(id)
+            // one already ending is the sweep's to finish.
+            if (session.endReason != null) continue
+            try {
+                measure(id, session)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                log.warn(e) { "Reading cpu usage failed: sandbox=[$id]" }
-                unreadable(id, session)
-                continue
+                // a container that would not go must not hide the sessions after it.
+                log.warn(e) { "Session could not be stopped by the cpu guard: sandbox=[$id]" }
             }
-            misses.remove(id)
-            val previous = burns[id]?.takeIf { it.session == session.startedAt }
-            val unattended = when {
-                previous == null -> Duration.ZERO
-                session.busy || session.lastActiveAt >= previous.measuredAt || micros < previous.micros -> previous.unattended
-                else -> previous.unattended + (micros - previous.micros).microseconds
-            }
-            burns[id] = Burn(session.startedAt, micros, now, unattended)
-            if (unattended > limit && stopIfIdle(id, session, StopReason.CPU_LIMIT)) {
-                burns.remove(id)
-                log.warn { "Session stopped for unattended cpu: sandbox=[$id] unattended=[$unattended] limit=[$limit]" }
-            }
+        }
+    }
+
+    private suspend fun measure(id: SandboxId, session: Sessions.Session) {
+        // taken before the counter: activity that ends while it is read then marks the next interval too.
+        val now = clock.now()
+        val micros = try {
+            runtime.cpuMicros(id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.warn(e) { "Reading cpu usage failed: sandbox=[$id]" }
+            unreadable(id, session)
+            return
+        }
+        misses.remove(id)
+        val previous = burns[id]?.takeIf { it.session == session.startedAt }
+        val unattended = when {
+            previous == null -> Duration.ZERO
+            session.busy || session.lastActiveAt >= previous.measuredAt || micros < previous.micros -> previous.unattended
+            else -> previous.unattended + (micros - previous.micros).microseconds
+        }
+        burns[id] = Burn(session.startedAt, micros, now, unattended)
+
+        if (unattended > limit && stopIfIdle(id, session, StopReason.CPU_LIMIT)) {
+            burns.remove(id)
+            log.warn { "Session stopped for unattended cpu: sandbox=[$id] unattended=[$unattended] limit=[$limit]" }
         }
     }
 

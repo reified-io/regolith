@@ -16,9 +16,10 @@ object PublicResolvers {
  * runs as in the host's network namespace, which the host's own output rules confine.
  */
 object EgressListener {
-    const val HTTP_PORT = 49532
-    const val TLS_PORT = 49533
-    const val DNS_PORT = 49534
+    // below the range hosts hand out to outgoing connections, one of which could hold the port at a start.
+    const val HTTP_PORT = 29532
+    const val TLS_PORT = 29533
+    const val DNS_PORT = 29534
 
     /** Outside the ranges distributions give people and systemd gives services, so it names the proxy alone. */
     const val UID = 60531
@@ -31,16 +32,19 @@ object EgressListener {
  * ```
  * DOCKER-USER -> P        from and to the sandbox bridge
  *   P    inbound NEW dropped · spoofed sources dropped · the pool's own subnet, the floor and the host's
- *        addresses rejected · SMTP rejected · connection and packet rates metered per source ·
+ *        addresses rejected · SMTP rejected · open connections, and connection and packet rates, metered
+ *        per source ·
  *        DNS -> N · everything -> D
+ *   C    what one source holds open. its count lives in its rule, so the helper leaves the chain alone while it
+ *        reads the same, and a change of any policy does not start the count over
  *   N    only the given public resolvers
  *   D    source address -> that sandbox's chain; an address with no policy is rejected
  *   S…   public: return · allowlist: the given resolvers on port 53 (unless proxied) and the listed
  *        networks return, the rest rejected
  * INPUT -> P_IN     the host offers a sandbox nothing but the egress proxy, and that only to an address
  *                   whose policy names domains
- * OUTPUT -> P_O     the egress proxy's uid: the floor, then only DNS to the given resolvers and ports
- *                   80 and 443
+ * OUTPUT -> P_O     the egress proxy's uid: the host's own addresses whichever they are by now, the floor,
+ *                   then only DNS to the given resolvers and ports 80 and 443
  * PREROUTING (nat) -> P_R    a proxied address's DNS, port 80 and port 443, unless bound for a listed
  *                            network, are redirected to the egress proxy
  * ```
@@ -61,11 +65,12 @@ class FirewallRules(
         val main = prefix
         val input = "${prefix}_IN"
         val output = "${prefix}_O"
+        val open = "${prefix}_C"
         val dns = "${prefix}_N"
         val dispatch = "${prefix}_D"
         val entries = sandboxes.entries.sortedBy { it.key }.map { (address, policy) -> Triple(address, sandboxChain(address), policy) }
         val proxied = entries.mapNotNull { (address, _, policy) -> (policy as? NetworkPolicy.Allowlist)?.takeIf { it.proxied }?.let { address to it } }
-        val chains = listOf(main, input, output, dns, dispatch) + entries.map { it.second }
+        val chains = listOf(main, input, output, open, dns, dispatch) + entries.map { it.second }
         val bridge = network.bridge
         val hash = prefix.removePrefix("RGL_").lowercase()
 
@@ -81,11 +86,15 @@ class FirewallRules(
         refused.distinct().forEach { rule(main, "-i $bridge -d $it -j REJECT") }
         rule(main, "-i $bridge -p tcp -m multiport --dports 25,465,587 -j REJECT")
         // metering comes before anything that returns: a rule after an early RETURN never counts.
+        rule(main, "-i $bridge -m conntrack --ctstate NEW -j $open")
         rule(main, "-i $bridge -m conntrack --ctstate NEW -m hashlimit --hashlimit-name rgl${hash}c --hashlimit-mode srcip --hashlimit-above 100/sec --hashlimit-burst 200 -j REJECT")
         rule(main, "-i $bridge -m hashlimit --hashlimit-name rgl${hash}p --hashlimit-mode srcip --hashlimit-above 10000/sec --hashlimit-burst 20000 -j DROP")
         rule(main, "-i $bridge -p udp -m udp --dport 53 -j $dns")
         rule(main, "-i $bridge -p tcp -m tcp --dport 53 -j $dns")
         rule(main, "-i $bridge -j $dispatch")
+
+        // written the way iptables prints it, which is what the helper compares it with.
+        rule(open, "-m connlimit --connlimit-above $MAX_CONNECTIONS --connlimit-mask 32 --connlimit-saddr -j REJECT --reject-with icmp-port-unreachable")
 
         PublicResolvers.addresses.forEach { rule(dns, "-d $it/32 -j RETURN") }
         rule(dns, "-j REJECT")
@@ -114,6 +123,7 @@ class FirewallRules(
 
         if (proxied.isNotEmpty()) {
             // what is redirected to the proxy arrives here instead of in forward, so it is metered here too.
+            rule(input, "-i $bridge -m conntrack --ctstate NEW -j $open")
             rule(input, "-i $bridge -m conntrack --ctstate NEW -m hashlimit --hashlimit-name rgl${hash}i --hashlimit-mode srcip --hashlimit-above 100/sec --hashlimit-burst 200 -j REJECT")
             rule(input, "-i $bridge -m hashlimit --hashlimit-name rgl${hash}q --hashlimit-mode srcip --hashlimit-above 10000/sec --hashlimit-burst 20000 -j DROP")
         }
@@ -129,6 +139,8 @@ class FirewallRules(
         // the proxy works in the host's namespace, past the bridge, so the floor is put on its uid again here.
         rule(output, "-m owner ! --uid-owner ${EgressListener.UID} -j RETURN")
         rule(output, "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN")
+        // by what the kernel holds to be local now: the list below is of the addresses there were at startup.
+        rule(output, "-m addrtype --dst-type LOCAL -j REJECT")
         (refused + Cidr.parse(network.subnet)).distinct().forEach { rule(output, "-d $it -j REJECT") }
         PublicResolvers.addresses.forEach { resolver ->
             listOf("udp", "tcp").forEach { rule(output, "-d $resolver/32 -p $it -m $it --dport 53 -j RETURN") }
@@ -166,6 +178,12 @@ class FirewallRules(
     private fun proxyChain(address: String): String = "${prefix}_T${digest(address).take(12).uppercase()}"
 
     companion object {
+        /**
+         * How many connections one sandbox holds open at a time. The kernel tracks every one of them, an idle
+         * one for days, in a table the whole host shares.
+         */
+        private const val MAX_CONNECTIONS = 2048
+
         private val PREFIX = Regex("RGL_[0-9A-F]{8}")
         private val ADDRESS = Regex("""(\d{1,3}\.){3}\d{1,3}""")
 

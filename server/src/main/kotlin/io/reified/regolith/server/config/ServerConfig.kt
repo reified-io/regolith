@@ -7,6 +7,7 @@ import io.reified.regolith.server.domain.Lifecycle
 import io.reified.regolith.server.domain.NetworkPolicy
 import io.reified.regolith.server.domain.RegolithError
 import io.reified.regolith.server.domain.Resources
+import io.reified.regolith.server.domain.requireValid
 import java.nio.file.Path
 import kotlin.io.path.Path
 import kotlin.io.path.readText
@@ -61,7 +62,37 @@ data class ServerConfig(
         val maxSnapshots: Int,
         val execsRetained: Int,
         val unattendedCpu: Duration,
-    )
+    ) {
+
+        /** Throws [RegolithError.Invalid] unless a sandbox may have [resources]. */
+        fun requireAllowed(resources: Resources) {
+            requireValid(resources.cpus in MIN_CPUS..maxCpus) { "cpus is between $MIN_CPUS and $maxCpus" }
+            requireValid(resources.memoryMb in MIN_MEMORY_MB..maxMemoryMb) { "memoryMb is between $MIN_MEMORY_MB and $maxMemoryMb" }
+            requireValid(resources.homeMb in MIN_HOME_MB..maxHomeMb) { "homeMb is between $MIN_HOME_MB and $maxHomeMb" }
+        }
+
+        /** Throws [RegolithError.Invalid] unless a sandbox may live by [lifecycle]. */
+        fun requireAllowed(lifecycle: Lifecycle) {
+            requireValid(lifecycle.maxSession in MIN_SESSION..maxSession) {
+                "maxSessionSeconds is between ${MIN_SESSION.inWholeSeconds} and ${maxSession.inWholeSeconds}"
+            }
+            requireValid(lifecycle.idleStop in MIN_IDLE..lifecycle.maxSession) {
+                "idleStopSeconds is between ${MIN_IDLE.inWholeSeconds} and maxSessionSeconds (${lifecycle.maxSession.inWholeSeconds})"
+            }
+            requireValid(lifecycle.retain >= Duration.ZERO && lifecycle.retain <= maxRetain) {
+                "retainDays is between 0 and ${maxRetain.inWholeDays}"
+            }
+        }
+
+        companion object {
+            /** What docker can tell apart from no limit at all: it reads a cpu quota in hundredths. */
+            const val MIN_CPUS = 0.01
+            const val MIN_MEMORY_MB = 128
+            const val MIN_HOME_MB = 256
+            val MIN_SESSION = 60.seconds
+            val MIN_IDLE = 30.seconds
+        }
+    }
 
     override fun toString(): String = "ServerConfig(bind=$bind, port=$port, namespace=$namespace, stateDir=$stateDir)"
 
@@ -121,13 +152,21 @@ data class ServerConfig(
                 siteTerm = read.int("REGOLITH_SITE_DAYS", 30).days.also { check(it <= maxSiteTerm) { "REGOLITH_SITE_DAYS exceeds REGOLITH_MAX_SITE_DAYS" } },
             )
 
+            // what every create that names nothing would be refused for, told at startup instead.
+            try {
+                limits.requireAllowed(defaults.resources)
+                limits.requireAllowed(defaults.lifecycle)
+            } catch (e: RegolithError.Invalid) {
+                error("No sandbox could be created with the configured defaults: ${e.message}")
+            }
+
             val pagesUrl = env["REGOLITH_PAGES_URL"]?.trim()?.ifEmpty { null }
             val namespace = env["REGOLITH_NAMESPACE"]?.trim().orEmpty().ifEmpty { "regolith" }
             check(NAMESPACE.matches(namespace)) { "REGOLITH_NAMESPACE must be 1-24 lowercase letters, digits and hyphens" }
 
             return ServerConfig(
                 bind = env["REGOLITH_BIND"]?.trim().orEmpty().ifEmpty { "0.0.0.0" },
-                port = read.int("REGOLITH_PORT", 8080),
+                port = read.int("REGOLITH_PORT", 8080).also { check(it <= MAX_PORT) { "REGOLITH_PORT is at most $MAX_PORT, got `$it`" } },
                 token = readToken(env),
                 namespace = namespace,
                 stateDir = Path(env["REGOLITH_STATE_DIR"]?.trim().orEmpty().ifEmpty { "/var/lib/regolith" }),
@@ -154,6 +193,7 @@ data class ServerConfig(
         }
 
         private const val MIB = 1024L * 1024L
+        private const val MAX_PORT = 65_535
         private val NAMESPACE = Regex("[a-z][a-z0-9-]{0,23}")
 
         /** The token of the pages role, which only matters when this server publishes to one. */
@@ -200,7 +240,7 @@ private class EnvReader(private val env: Map<String, String>) {
     fun double(name: String, fallback: Double): Double {
         val raw = env[name]?.trim().orEmpty().ifEmpty { return fallback }
         val value = checkNotNull(raw.toDoubleOrNull()) { "$name must be a number, got `$raw`" }
-        check(value > 0) { "$name must be positive, got `$raw`" }
+        check(value > 0 && value.isFinite()) { "$name must be positive, got `$raw`" }
 
         return value
     }

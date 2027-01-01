@@ -18,9 +18,7 @@ import io.reified.regolith.server.store.FileStateStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.exists
@@ -73,7 +71,7 @@ class Doctor(private val config: ServerConfig, private val docker: DockerCli) {
         checks += attempt("state") { withContext(Dispatchers.IO) { stateCheck(config.stateDir, config.namespace) } }
         if (helpers != null) checks += attempt("orphan-homes") { orphanHomes(helpers) }
         val claimed = records?.mapNotNull { it.site?.label?.value }?.toSet()
-        checks += pagesCheck(config.pagesUrl, claimed) { PagesPublisher(it, checkNotNull(config.pagesToken)) }
+        checks += attempt("pages") { pagesCheck(config.pagesUrl, claimed) { PagesPublisher(it, checkNotNull(config.pagesToken)) } }
 
         return checks
     }
@@ -86,11 +84,13 @@ class Doctor(private val config: ServerConfig, private val docker: DockerCli) {
             throw e
         } catch (e: RuntimeException) {
             null
+        } catch (e: IOException) {
+            null
         }
     }
 
     private suspend fun dockerHost(): Check {
-        val refusals = DockerHost.refusals(docker)
+        val refusals = DockerHost.refusals(DockerHost.info(docker))
 
         return if (refusals.isEmpty()) {
             ok("docker-host", "A rootful Docker Engine that programs iptables, so host firewall rules police its containers")
@@ -100,14 +100,13 @@ class Doctor(private val config: ServerConfig, private val docker: DockerCli) {
     }
 
     private suspend fun cgroups(): Check {
-        // read as json: a go template names struct fields, which differ from the json keys docker documents.
-        val info = Json.parseToJsonElement(docker.run(listOf("info", "--format", "{{json .}}")).requireText("docker info")).jsonObject
-        fun field(key: String) = info[key]?.jsonPrimitive?.content
-        val missing = listOf("MemoryLimit", "PidsLimit", "CpuCfsQuota").filter { field(it) != "true" }
+        val info = DockerHost.info(docker)
+        val unbounded = DockerHost.unbounded(info)
+        val cpus = DockerHost.cpus(info)
 
         return when {
-            field("CgroupVersion") != "2" -> fail("cgroups", "Docker runs on cgroup ${field("CgroupVersion")}; sandboxes need cgroup v2")
-            missing.isNotEmpty() -> fail("cgroups", "Docker cannot enforce ${missing.joinToString()}; sandboxes need memory, process and CPU limits")
+            unbounded.isNotEmpty() -> fail("cgroups", unbounded.joinToString("; "))
+            config.limits.maxCpus > cpus -> warn("cgroups", "REGOLITH_MAX_CPUS is ${config.limits.maxCpus} and this host has $cpus; a sandbox given more gets all there are")
             else -> ok("cgroups", "cgroup v2 with memory, process and CPU limits")
         }
     }
@@ -142,9 +141,12 @@ class Doctor(private val config: ServerConfig, private val docker: DockerCli) {
         val positions = result.text.lines().filter { it.startsWith("position ") }
         val backend = positions.firstOrNull()?.split(' ')?.getOrNull(1) ?: "iptables"
         val hooks = positions.filter { it.split(' ')[1] == backend && it.split(' ')[2] != "FORWARD" }
+        // docker turns it on with the first network that keeps its containers apart, so before that it may be off.
+        val apart = "bridged traffic filtered 1" in result.text.lines()
         val ipv6 = if (positions.any { "ip6tables" in it }) "; ip6tables present" else "; no ip6tables, IPv6 stays off inside sandboxes"
 
         return when {
+            !apart && id.ok -> fail("netfilter", "Sandboxes could reach each other: set the sysctl net.bridge.bridge-nf-call-iptables to 1")
             hooks.all { it.endsWith(" missing") } -> ok("netfilter", "$backend, prefix $prefix; the rules are installed when the server starts$ipv6")
             hooks.all { it.endsWith(" 2") } -> ok("netfilter", "$backend, prefix $prefix; rules installed and hooked first$ipv6")
             else -> warn("netfilter", "$backend, prefix $prefix; rules installed but not first in every chain, which the network guard repairs$ipv6")
@@ -181,7 +183,7 @@ class Doctor(private val config: ServerConfig, private val docker: DockerCli) {
         if (free >= config.minFreeMb) {
             ok("free-space", "$free MB free where the state directory lives")
         } else {
-            fail("free-space", "$free MB free, below REGOLITH_MIN_FREE_MB (${config.minFreeMb}); new sessions and uploads would be refused")
+            warn("free-space", "$free MB free, below REGOLITH_MIN_FREE_MB (${config.minFreeMb}); the server starts and refuses new sessions until there is more")
         }
     }
 
@@ -189,8 +191,10 @@ class Doctor(private val config: ServerConfig, private val docker: DockerCli) {
         val disks = HomeDisks(docker, helpers, config.namespace, config.stateDir, config.minFreeMb)
         val homes = disks.list().map { it.value }
         val unrecognized = disks.unrecognized()
-        val recorded = withContext(Dispatchers.IO) { FileStateStore.recordedIds(config.stateDir) }.toSet()
-        val orphans = homes.filterNot { it in recorded }
+        val known = withContext(Dispatchers.IO) {
+            FileStateStore.recordedIds(config.stateDir) + FileStateStore.unfinished(config.stateDir).filter { it.snapshot == null }.map { it.sandbox.value }
+        }.toSet()
+        val orphans = homes.filterNot { it in known }
 
         return when {
             orphans.isNotEmpty() -> fail("orphan-homes", OrphanHomes.message(orphans))
@@ -218,12 +222,13 @@ class Doctor(private val config: ServerConfig, private val docker: DockerCli) {
     companion object {
         /**
          * The state directory: its namespace, and whether this server can read every record in it. A record
-         * of another schema stops the server at its first one, so all of them are counted here, beside a
+         * it cannot decode stops the server too, and one of another schema stops the server at its first one, so all of them are counted here, beside a
          * live server of the version before as much as on a host about to start this one.
          */
         fun stateCheck(root: Path, namespace: String): Check {
             val pin = root.resolve("namespace")
             val behind = if (root.exists()) FileStateStore.schemas(root).filterKeys { it != FileStateStore.SCHEMA } else emptyMap()
+            val unreadable = if (behind.isEmpty()) FileStateStore.unreadable(root) else emptyList()
 
             return when {
                 !root.exists() -> ok("state", "$root does not exist yet; the server creates it")
@@ -234,6 +239,7 @@ class Doctor(private val config: ServerConfig, private val docker: DockerCli) {
                     "${behind.values.sum()} records under $root/sandboxes have schema ${behind.keys.sorted().joinToString()}, " +
                         "and this server reads schema ${FileStateStore.SCHEMA}; with the server stopped, move them as the notes of this release say",
                 )
+                unreadable.isNotEmpty() -> fail("state", "${unreadable.size} records stop the server from starting, the first: ${unreadable.first()}")
                 FileStateStore.inUse(root) -> ok("state", "$root is in use by a running server")
                 else -> ok("state", "$root holds ${FileStateStore.recordedIds(root).size} sandboxes; no server is using it")
             }

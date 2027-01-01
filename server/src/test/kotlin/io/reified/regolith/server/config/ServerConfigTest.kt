@@ -75,4 +75,15 @@ class ServerConfigTest {
         assertFailsWith<IllegalStateException> { load("REGOLITH_BLOCKED_CIDRS" to "not-an-address") }
         assertFailsWith<IllegalStateException> { load("REGOLITH_HOME_READ_BPS" to "fast") }
     }
+
+    // each of these started a server on which every create that named nothing was refused.
+    @Test
+    fun `defaults no sandbox could be created with stop the server`() {
+        assertFailsWith<IllegalStateException> { load("REGOLITH_MAX_SESSION_SECONDS" to "600") }
+        assertFailsWith<IllegalStateException> { load("REGOLITH_MEMORY_MB" to "64") }
+        assertFailsWith<IllegalStateException> { load("REGOLITH_CPUS" to "0.001") }
+        assertFailsWith<IllegalStateException> { load("REGOLITH_MAX_CPUS" to "Infinity") }
+        assertFailsWith<IllegalStateException> { load("REGOLITH_PORT" to "70000") }
+        assertEquals(600.seconds, load("REGOLITH_MAX_SESSION_SECONDS" to "600", "REGOLITH_IDLE_STOP_SECONDS" to "300").defaults.lifecycle.maxSession)
+    }
 }

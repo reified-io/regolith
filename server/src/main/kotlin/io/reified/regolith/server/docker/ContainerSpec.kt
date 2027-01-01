@@ -45,6 +45,8 @@ class ContainerSpec(
      * first exec, which is what lets the network policy be applied after start and before use.
      */
     fun run(sandbox: Sandbox, home: HomeMount, image: String): List<String> {
+        // the sandbox's own variables are not here but on each command: the server's helpers run in this
+        // container too, and would take one such as LD_PRELOAD from it.
         val memory = sandbox.resources.memoryMb
         val cpus = String.format(Locale.ROOT, "%.2f", sandbox.resources.cpus)
         val args = mutableListOf(
@@ -90,11 +92,14 @@ class ContainerSpec(
             homeReadBps?.let { args += listOf("--device-read-bps", "$device:$it") }
             homeWriteBps?.let { args += listOf("--device-write-bps", "$device:$it") }
         }
-        for ((key, value) in sandbox.env) args += listOf("--env", "$key=$value")
         args += listOf("--entrypoint", "sleep", image, "infinity")
 
         return args
     }
+
+    fun pause(sandbox: SandboxId): List<String> = listOf("pause", container(sandbox))
+
+    fun unpause(sandbox: SandboxId): List<String> = listOf("unpause", container(sandbox))
 
     fun connect(sandbox: SandboxId): List<String> = listOf("network", "connect", network, container(sandbox))
 
@@ -123,10 +128,15 @@ class ContainerSpec(
      * Signals every process whose environment carries the exec's marker. A process can shed the marker
      * by clearing its environment; stopping the session is the backstop that reaches everything.
      */
-    fun signal(sandbox: SandboxId, exec: ExecId, signal: Signal): List<String> = helper(
+    fun signal(sandbox: SandboxId, exec: ExecId, signal: Signal): List<String> = signal(sandbox, "$EXEC_MARKER=$exec", signal)
+
+    /** Kills every process of one [transfer]. A sandbox can stop a helper but not keep a kill from it. */
+    fun killTransfer(sandbox: SandboxId, transfer: String): List<String> = signal(sandbox, "$TRANSFER_MARKER=$transfer", Signal.KILL)
+
+    private fun signal(sandbox: SandboxId, marker: String, signal: Signal): List<String> = helper(
         sandbox,
-        """for p in /proc/[0-9]*; do if grep -qxzF "$EXEC_MARKER=${'$'}1" "${'$'}p/environ" 2>/dev/null; then kill -s "${'$'}2" "${'$'}{p#/proc/}" 2>/dev/null; fi; done; exit 0""",
-        exec.value,
+        """for p in /proc/[0-9]*; do if grep -qxzF "${'$'}1" "${'$'}p/environ" 2>/dev/null; then kill -s "${'$'}2" "${'$'}{p#/proc/}" 2>/dev/null; fi; done; exit 0""",
+        marker,
         signal.name,
     )
 
@@ -141,14 +151,20 @@ class ContainerSpec(
      * file without blocking, so a fifo swapped in after the server checked the path ends the read at once
      * instead of holding it open for a writer that never comes; for a regular file the flag changes nothing.
      */
-    fun read(sandbox: SandboxId, path: String, range: ByteRange? = null): List<String> = helperArgs(
+    fun read(sandbox: SandboxId, path: String, transfer: String, range: ByteRange? = null): List<String> = transferArgs(
         sandbox,
+        transfer,
         listOf("dd", "if=$path", "bs=64K", "iflag=nonblock,skip_bytes,count_bytes", "skip=${range?.offset ?: 0}", "status=none") +
             listOfNotNull(range?.length?.let { "count=$it" }),
     )
 
-    /** A directory as a tar archive on stdout, written by the sandbox user. */
-    fun archiveOut(sandbox: SandboxId, path: String): List<String> = helperArgs(sandbox, listOf("tar", "-C", path, "-cf", "-", "."))
+    /**
+     * A directory as a tar archive on stdout, written by the sandbox user, so the copy reaches exactly what a
+     * command could and the server bounds it as it arrives. `docker cp` would do neither: the daemon reads
+     * as root and hands over the whole tree before anything can stop it.
+     */
+    fun archiveOut(sandbox: SandboxId, path: String, transfer: String): List<String> =
+        transferArgs(sandbox, transfer, listOf("tar", "-C", path, "-cf", "-", "."))
 
     /**
      * A tar archive from stdin, unpacked into a directory made first if it is missing. GNU tar skips
@@ -156,9 +172,11 @@ class ContainerSpec(
      * nowhere a command could not. Tar stops reading at the archive's end marker, so what a client sent
      * after it is read to the end: a writer that leaves a body unread has failed to take it.
      */
-    fun archiveIn(sandbox: SandboxId, path: String): List<String> = listOf(
-        "exec", "--interactive", "--user", "${SandboxLayout.UID}:${SandboxLayout.UID}", "--env", HELPER_PATH, container(sandbox),
-        "/bin/sh", "-c", """mkdir -p -- "${'$'}1" && tar -C "${'$'}1" -xf - --no-same-owner && exec cat > /dev/null""", "regolith-unpack", path,
+    fun archiveIn(sandbox: SandboxId, path: String, transfer: String): List<String> = transferArgs(
+        sandbox,
+        transfer,
+        listOf("/bin/sh", "-c", """mkdir -p -- "${'$'}1" && tar -C "${'$'}1" -xf - --no-same-owner && exec cat > /dev/null""", "regolith-unpack", path),
+        stdin = true,
     )
 
     /** The home's filesystem: block size, blocks, free blocks, and blocks free to the sandbox user. */
@@ -172,13 +190,6 @@ class ContainerSpec(
     fun tree(sandbox: SandboxId, path: String): List<String> =
         helper(sandbox, """find "${'$'}1" -type f -printf '%s\0%P\0'""", path)
 
-    /**
-     * Streams a directory out of the session as a tar archive written by the sandbox user, so the copy
-     * reaches exactly what a command could and the server bounds it as it arrives. `docker cp` would
-     * do neither: the daemon reads as root and hands over the whole tree before anything can stop it.
-     */
-    fun copyOut(sandbox: SandboxId, path: String): List<String> =
-        helperArgs(sandbox, listOf("tar", "-C", path, "-cf", "-", "."))
 
     /** The daemon's view of whether the session container runs; nothing is started inside it. */
     fun running(sandbox: SandboxId): List<String> = listOf("inspect", "--format", "{{.State.Running}}", container(sandbox))
@@ -195,11 +206,15 @@ class ContainerSpec(
      * renames the file: an input that ends early looks like a finished one from in here, so only the
      * server, which knows the whole body arrived, puts it in place with [move].
      */
-    fun write(sandbox: SandboxId, path: String, temporaryName: String): List<String> = listOf(
-        "exec", "--interactive", "--user", "${SandboxLayout.UID}:${SandboxLayout.UID}", "--env", HELPER_PATH, container(sandbox),
-        "/bin/sh", "-c",
-        """set -e; dir=${'$'}(dirname -- "${'$'}1"); mkdir -p -- "${'$'}dir"; if ! cat > "${'$'}dir/${'$'}2"; then rm -f -- "${'$'}dir/${'$'}2"; exit 1; fi""",
-        "regolith-write", path, temporaryName,
+    fun write(sandbox: SandboxId, path: String, temporaryName: String, transfer: String): List<String> = transferArgs(
+        sandbox,
+        transfer,
+        listOf(
+            "/bin/sh", "-c",
+            """set -e; dir=${'$'}(dirname -- "${'$'}1"); mkdir -p -- "${'$'}dir"; if ! cat > "${'$'}dir/${'$'}2"; then rm -f -- "${'$'}dir/${'$'}2"; exit 1; fi""",
+            "regolith-write", path, temporaryName,
+        ),
+        stdin = true,
     )
 
     /** Renames the temporary sibling [write] filled over [path], so a reader never sees half a file. */
@@ -208,7 +223,6 @@ class ContainerSpec(
 
     fun delete(sandbox: SandboxId, path: String, recursive: Boolean, directory: Boolean): List<String> = helperArgs(
         sandbox,
-
         when {
             recursive -> listOf("rm", "-rf", "--", path)
             directory -> listOf("rmdir", "--", path)
@@ -222,9 +236,15 @@ class ContainerSpec(
     private fun helperArgs(sandbox: SandboxId, command: List<String>): List<String> =
         listOf("exec", "--user", "${SandboxLayout.UID}:${SandboxLayout.UID}", "--env", HELPER_PATH, container(sandbox)) + command
 
+    /** A helper that streams for as long as its data takes, marked so [killTransfer] can end it from inside. */
+    private fun transferArgs(sandbox: SandboxId, transfer: String, command: List<String>, stdin: Boolean = false): List<String> =
+        listOf("exec") + (if (stdin) listOf("--interactive") else emptyList()) +
+            listOf("--user", "${SandboxLayout.UID}:${SandboxLayout.UID}", "--env", HELPER_PATH, "--env", "$TRANSFER_MARKER=$transfer", container(sandbox)) + command
+
     companion object {
         const val LABEL_PREFIX = "io.reified.regolith"
         const val EXEC_MARKER = "REGOLITH_EXEC_ID"
+        const val TRANSFER_MARKER = "REGOLITH_TRANSFER_ID"
         const val PIDS_LIMIT = 512
         const val NOFILE = 4096
         const val MAX_TMP_MB = 512

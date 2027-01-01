@@ -38,9 +38,9 @@ Docker's published ports bypass host firewalls such as ufw. Publish on a specifi
 | Variable | Default | Meaning |
 |---|---|---|
 | `REGOLITH_BIND` | `0.0.0.0` | Address the API listens on inside the container |
-| `REGOLITH_PORT` | `8080` | Port the API listens on |
+| `REGOLITH_PORT` | `8080` | Port the API listens on. `compose.yaml` publishes 8080 and the image's health check asks there, so with either leave it and move `REGOLITH_PUBLISH` instead |
 | `REGOLITH_STATE_DIR` | `/var/lib/regolith` | Sandbox and exec records and output logs; one server per directory |
-| `REGOLITH_NAMESPACE` | `regolith` | Prefix of every container, network and label this server owns; fixed for a state directory |
+| `REGOLITH_NAMESPACE` | `regolith` | Prefix of every container, network and label this server owns; fixed for a state directory. Two servers on one Docker host need one each: a server removes every container of its namespace when it starts |
 | `REGOLITH_DOCKER` | `docker` | The Docker-compatible CLI to drive |
 | `REGOLITH_SHELL` | `/bin/bash` | Shell that runs `shell` commands, called as `<shell> -c <script>` |
 | `REGOLITH_HELPER_IMAGE` | the server's own image | Image of the firewall and home disk helpers. Unset, the server finds it by inspecting the container it runs in; set it when the server runs outside a container |
@@ -60,14 +60,17 @@ How much of the host sandboxes may take, and what else on its network they must 
 ## Sandbox defaults and ceilings
 
 A sandbox takes the default for anything its creator leaves out and can never exceed a ceiling. Both
-are advertised by `GET /v1/info`.
+are advertised by `GET /v1/info`. The defaults have to be ones a sandbox may have, or the server does
+not start: at least 0.01 CPUs, 128 MB of memory and a 256 MB home, and an idle stop of 30 seconds or
+more that is no longer than the session's lifetime — so lowering `REGOLITH_MAX_SESSION_SECONDS` below
+900 takes a lower `REGOLITH_IDLE_STOP_SECONDS` with it.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `REGOLITH_SANDBOX_IMAGE` | `ghcr.io/reified-io/regolith-sandbox:<server version>` | Default sandbox image |
 | `REGOLITH_ALLOWED_IMAGES` | — | Further images a sandbox may ask for, comma-separated; one per repository |
 | `REGOLITH_NETWORK` | `public` | Default network mode: `public` or `none` |
-| `REGOLITH_CPUS` / `REGOLITH_MAX_CPUS` | `1` / `2` | CPUs per session |
+| `REGOLITH_CPUS` / `REGOLITH_MAX_CPUS` | `1` / `2` | CPUs per session; more than the host has is all it has |
 | `REGOLITH_MEMORY_MB` / `REGOLITH_MAX_MEMORY_MB` | `1024` / `4096` | Memory per session, with no swap |
 | `REGOLITH_HOME_MB` / `REGOLITH_MAX_HOME_MB` | `4096` / `16384` | Home size; an update may grow it, never shrink it |
 

@@ -43,15 +43,22 @@ class SitePublishing(
     private val runtime: SandboxRuntime,
     private val config: ServerConfig,
     private val publisher: SitePublisher?,
+    private val health: Health,
     private val clock: Clock,
 ) {
 
     // one publish or takedown per sandbox at a time: two first publishes would otherwise each make a
     // label, and the one not recorded would be served with nothing left to take it down.
     private val locks = KeyedLocks<SandboxId>()
+    private val snapshots: Path = config.stateDir.resolve("publish")
 
     /** Whether this server publishes at all, which `GET /v1/info` reports so a client need not try. */
     val available: Boolean get() = publisher != null
+
+    /** Deletes the snapshots a previous run was sending when it stopped. */
+    suspend fun recover() = withContext(Dispatchers.IO) {
+        check(snapshots.toFile().deleteRecursively()) { "The snapshots left in $snapshots could not be deleted" }
+    }
 
     /**
      * Publishes [path] as this sandbox's site until [until]. Without one the site gets the default term
@@ -62,6 +69,8 @@ class SitePublishing(
      */
     suspend fun publish(id: SandboxId, path: String, until: Instant?): ServedSite = locks.withLock(id) {
         val pages = configured()
+        // the snapshot lands on the server's own disk, not in the sandbox's home.
+        health.require(Health.STORAGE)
         val limits = pages.limits()
         val directory = resolvePath(path)
         val now = clock.now()
@@ -81,18 +90,37 @@ class SitePublishing(
                 // bounded again as it arrives: the listing was a moment ago, and the sandbox keeps writing.
                 runtime.copyOut(id, directory, snapshot, limits.bounds)
             }
-            val published = pages.publish(label.value, snapshot)
             // recorded only once the release is live, so a failed first publish leaves no label behind.
-            record(id, site)
+            val published = if (current == null) firstRelease(pages, id, site, snapshot) else pages.publish(label.value, snapshot).also { record(id, site) }
             log.info { "Site published: sandbox=[$id] site=[$label] release=[${published.release}] files=[${published.files}] until=[${site.until}]" }
             ServedSite(published, site.until)
         } finally {
-            withContext(Dispatchers.IO) { snapshot.toFile().deleteRecursively() }
+            withContext(NonCancellable + Dispatchers.IO) { snapshot.toFile().deleteRecursively() }
         }
     }
 
     /**
-     * Records a site that has just gone live. A sandbox deleted while its files were on the way took down
+     * Publishes a site at a label no record holds yet. Whatever goes wrong from there, the release may be live
+     * all the same — an answer that was lost says nothing of what happened — so the label is taken down again:
+     * nobody would know it otherwise, and the site would outlive every term.
+     */
+    private suspend fun firstRelease(pages: SitePublisher, id: SandboxId, site: Site, snapshot: Path): PublishedSite {
+        try {
+            return pages.publish(site.label.value, snapshot).also { sandboxes.recordSite(id, site) }
+        } catch (e: Exception) {
+            withContext(NonCancellable) {
+                try {
+                    pages.unpublish(site.label.value)
+                } catch (failed: Exception) {
+                    log.error(failed) { "A site that may be live has no record; `orphans delete` takes it down: sandbox=[$id] site=[${site.label}]" }
+                }
+            }
+            throw e
+        }
+    }
+
+    /**
+     * Records the new term of a site that has just been updated. A sandbox deleted while its files were on the way took down
      * whatever its record named by then, which may not have been this release, so the site is taken down here.
      */
     private suspend fun record(id: SandboxId, site: Site) {
@@ -135,11 +163,14 @@ class SitePublishing(
 
     /**
      * Takes the site down once its term is over; the sweep calls it, and it looks again under the lock,
-     * since the term may have been moved since the sweep read it.
+     * since the term may have been moved since the sweep read it. A publish holds that lock for as long as its
+     * files take, and a copy of the home holds the sandbox for as long; the sweep has every other sandbox to see
+     * to, so it waits for neither: it comes again.
      */
     suspend fun expire(id: SandboxId) {
-        locks.withLock(id) {
-            val sandbox = sandboxes.find(id) ?: return@withLock
+        if (sandboxes.held(id)) return
+        locks.tryWithLock(id) {
+            val sandbox = sandboxes.find(id) ?: return@tryWithLock
             try {
                 takenDownIfOver(sandbox, clock.now())
             } catch (_: RegolithError.NotFound) {
@@ -184,7 +215,7 @@ class SitePublishing(
         publisher ?: throw RegolithError.NotImplemented("This server publishes nothing: no pages role is configured")
 
     private suspend fun snapshotDir(): Path = withContext(Dispatchers.IO) {
-        config.stateDir.resolve("publish").resolve(UUID.randomUUID().toString()).createDirectories()
+        snapshots.resolve(UUID.randomUUID().toString()).createDirectories()
     }
 
     private companion object {

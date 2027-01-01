@@ -13,14 +13,21 @@ import kotlin.io.path.readLines
 class Helpers(private val image: String, private val namespace: String) {
     private val label = "${ContainerSpec.LABEL_PREFIX}.namespace=$namespace"
 
-    fun firewall(vararg args: String): List<String> = listOf(
+    /**
+     * The firewall helper. With [lock], the host's own xtables lock is shared with it: the legacy backend
+     * replaces a whole table at a time, and two writers that do not take turns lose each other's rules.
+     */
+    fun firewall(vararg args: String, lock: Boolean = false): List<String> = listOf(
         "run", "--rm", "--interactive", "--pull=never", "--no-healthcheck",
         "--label", label,
         "--network=host",
         "--read-only",
+        // bash keeps a large here-string in a file, and the legacy backend will not even list without a lock file.
+        "--tmpfs", "/tmp:size=16m", "--tmpfs", "/run:size=1m",
         "--cap-drop=ALL", "--cap-add=NET_ADMIN", "--cap-add=NET_RAW",
         "--security-opt=no-new-privileges",
         "--pids-limit=64", "--memory=128m",
+    ) + (if (lock) listOf("--mount", "type=bind,src=$XTABLES_LOCK,dst=$XTABLES_LOCK") else emptyList()) + listOf(
         "--entrypoint", "$SCRIPTS/firewall.sh",
         image,
     ) + args
@@ -133,8 +140,11 @@ class Helpers(private val image: String, private val namespace: String) {
         image, LIFETIME_SECONDS.toString(), "nc", "-l", "-k", address, port.toString(),
     )
 
-    /** A throwaway sandbox-shaped container on the sandbox network, confined like a real session. */
-    fun probe(name: String, network: String): List<String> = listOf(
+    /**
+     * A throwaway sandbox-shaped container on the sandbox network, confined like a real session. It idles, or
+     * listens on [listen] to be the neighbor another probe must not reach.
+     */
+    fun probe(name: String, network: String, listen: Int? = null): List<String> = listOf(
         "run", "--detach", "--rm", "--pull=never", "--no-healthcheck",
         "--name", name,
         "--label", label,
@@ -147,14 +157,15 @@ class Helpers(private val image: String, private val namespace: String) {
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--pids-limit=64", "--memory=128m",
-        "--entrypoint", "sleep",
+        "--entrypoint", "timeout",
         image, LIFETIME_SECONDS.toString(),
-    )
+    ) + (listen?.let { listOf("nc", "-l", "-k", it.toString()) } ?: listOf("sleep", "infinity"))
 
     companion object {
         private val CONTAINER_ID = Regex("/containers/([0-9a-f]{64})/")
 
         const val SCRIPTS = "/opt/regolith/scripts"
+        private const val XTABLES_LOCK = "/run/xtables.lock"
         const val LIFETIME_SECONDS = 600
 
         /**

@@ -26,4 +26,16 @@ class DockerHostTest {
 
         return """{"ServerVersion":"29.8.0","OperatingSystem":"$system","OSType":"linux","SecurityOptions":[$options]$firewall}"""
     }
+
+    // docker takes a limit it cannot enforce with a warning, and runs the container without it.
+    @Test
+    fun `a daemon that cannot hold a sandbox to its limits is refused`() {
+        val able = """{"CgroupVersion":"2","MemoryLimit":true,"PidsLimit":true,"CpuCfsQuota":true,"NCPU":4}"""
+
+        assertEquals(emptyList(), DockerHost.unbounded(able))
+        assertEquals(4, DockerHost.cpus(able))
+        assertContains(DockerHost.unbounded(able.replace("\"MemoryLimit\":true", "\"MemoryLimit\":false")).single(), "memory")
+        assertContains(DockerHost.unbounded(able.replace("\"CgroupVersion\":\"2\"", "\"CgroupVersion\":\"1\"")).single(), "cgroup v2")
+        assertEquals(2, DockerHost.unbounded("{}").size)
+    }
 }

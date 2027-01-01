@@ -7,7 +7,7 @@ import io.reified.regolith.server.domain.ExecOutcome
 import io.reified.regolith.server.domain.ImagePolicy
 import io.reified.regolith.server.domain.Lifecycle
 import io.reified.regolith.server.domain.NetworkPolicy
-import io.reified.regolith.server.domain.RegolithError
+import io.reified.regolith.server.domain.PlatformFloor
 import io.reified.regolith.server.domain.Alias
 import io.reified.regolith.server.domain.Cidr
 import io.reified.regolith.server.domain.Resources
@@ -20,6 +20,7 @@ import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -102,8 +103,21 @@ class FileStateStoreTest {
             val record = root.resolve("sandboxes").resolve(sandbox.id.value).resolve("sandbox.json")
             Files.writeString(record, Files.readString(record).replace("140.82.112.0/20", "140.82.112.0 -j RETURN\\n-A X -s 1.1.1.1/20"))
 
-            assertFailsWith<RegolithError.Invalid> { store.sandboxes() }
+            val refused = assertFailsWith<IllegalStateException> { store.sandboxes() }
+            assertContains(refused.message.orEmpty(), record.toString())
         }
+    }
+
+    // the floor has grown since, and a record that allowed what it refuses now is no reason not to start.
+    @Test
+    fun `an allowlist recorded before the floor refused an address in it still reads`() = runBlocking {
+        val before = sandbox.copy(network = NetworkPolicy.Allowlist(listOf(Cidr.parse("168.63.129.16"))))
+
+        FileStateStore.open(root, "regolith").use { store ->
+            store.save(before)
+            assertEquals(listOf(before), store.sandboxes())
+        }
+        assertTrue(PlatformFloor.refuses(Cidr.parse("168.63.129.16")))
     }
 
     @Test

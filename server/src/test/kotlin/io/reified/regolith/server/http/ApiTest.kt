@@ -724,4 +724,48 @@ class ApiTest {
         assertTrue("does not exist" in missing.message.orEmpty(), "the error body must survive the status page: ${missing.message}")
         assertEquals(listOf(SandboxId.parse(sandbox.id)), server.homes.destroyed)
     }
+
+    private suspend fun io.ktor.server.testing.ApplicationTestBuilder.raw(path: String, body: String, accept: String? = null) = createClient {}.post(path) {
+        header(HttpHeaders.Authorization, "Bearer $TEST_TOKEN")
+        accept?.let { header(HttpHeaders.Accept, it) }
+        contentType(ContentType.Application.Json)
+        setBody(body)
+    }
+
+    @Test
+    fun `what a caller got wrong is its own error, never the server's`() = apiTest { server, client ->
+        val sandbox = client.getOrCreate("mistaken")
+        val path = "/v1/sandboxes/${sandbox.id}"
+        val exec = sandbox.startExec(ExecRequest(shell = "echo hi"))
+        val end = exec.await().outputEnd
+
+        for ((request, body) in listOf("$path/site" to """{"path":"dist","until":"tomorrow"}""", "$path/execs" to """{"shell":"echo \u0000"}""")) {
+            val refused = raw(request, body)
+            assertEquals(HttpStatusCode.BadRequest, refused.status, refused.bodyAsText())
+        }
+        assertEquals(ErrorCodes.INVALID_REQUEST, assertFailsWith<RegolithException> { exec.readOutput(end - 1) }.code)
+        assertEquals(ErrorCodes.NOT_FOUND, assertFailsWith<RegolithException> { sandbox.exec("0".repeat(32)).closeStdin() }.code)
+        assertEquals(ErrorCodes.INVALID_REQUEST, assertFailsWith<RegolithException> { client.create(CreateSandboxRequest(resources = ResourcesSpec(cpus = 0.001))) }.code)
+        assertEquals(1, server.sandboxes.all().size)
+    }
+
+    // a command that was started has to be told of, or the caller starts it again.
+    @Test
+    fun `a start answers in json whatever the client says it accepts`() = apiTest { _, client ->
+        val sandbox = client.getOrCreate("picky")
+
+        val answer = raw("/v1/sandboxes/${sandbox.id}/execs", """{"shell":"echo hi"}""", accept = "text/event-stream")
+
+        assertEquals(HttpStatusCode.Created, answer.status)
+        assertTrue(sandbox.execs().single().id in answer.bodyAsText())
+    }
+
+    @Test
+    fun `a label asked for twice with different values matches nothing`() = apiTest { _, client ->
+        client.create(CreateSandboxRequest(labels = mapOf("team" to "b")))
+
+        val page = createClient {}.get("/v1/sandboxes?label=team=a&label=team=b") { header(HttpHeaders.Authorization, "Bearer $TEST_TOKEN") }.bodyAsText()
+
+        assertTrue("\"sandboxes\":[]" in page, page)
+    }
 }

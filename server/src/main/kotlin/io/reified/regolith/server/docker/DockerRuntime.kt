@@ -22,14 +22,19 @@ import io.reified.regolith.server.ports.SessionHandle
 import io.reified.regolith.server.ports.Signal
 import io.reified.regolith.server.ports.SnapshotBounds
 import io.reified.regolith.server.ports.TreeFile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.EOFException
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -37,25 +42,56 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import java.util.UUID
 import kotlin.io.path.createDirectories
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 /** [SandboxRuntime] on one Docker host, driven through [DockerCli]. */
 class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSpec) : SandboxRuntime {
-    override suspend fun initialize(): SandboxNetwork {
-        // before anything is created: on such a daemon the floor installs and proves itself, and means nothing.
-        val refusals = DockerHost.refusals(docker)
-        check(refusals.isEmpty()) { "This Docker host cannot be policed: ${refusals.joinToString("; ")}" }
-        val leftovers = docker.run(listOf("ps", "--all", "--quiet", "--filter", "label=${spec.namespaceLabel}"))
-            .requireOk("Listing leftover sessions").text.lines().filter { it.isNotBlank() }
+    // docker refuses a quota above what the host has, where it would bound nothing anyway.
+    @Volatile
+    private var hostCpus = Double.MAX_VALUE
 
-        if (leftovers.isNotEmpty()) {
-            docker.run(listOf("rm", "--force") + leftovers).requireOk("Removing leftover sessions")
-            log.info { "Leftover sessions removed: count=[${leftovers.size}]" }
-        }
+    override suspend fun initialize(): SandboxNetwork {
+        // before anything is created: on such a daemon the floor installs and proves itself, and means
+        // nothing, or a container's limits are taken and not kept.
+        val info = DockerHost.info(docker)
+        val refusals = DockerHost.refusals(info)
+        check(refusals.isEmpty()) { "This Docker host cannot be policed: ${refusals.joinToString("; ")}" }
+        val unbounded = DockerHost.unbounded(info)
+        check(unbounded.isEmpty()) { "This Docker host cannot bound a sandbox: ${unbounded.joinToString("; ")}" }
+        DockerHost.cpus(info).takeIf { it > 0 }?.let { hostCpus = it.toDouble() }
+        removeLeftovers()
 
         return network()
     }
+
+    // a helper that was ending on its own refuses a second removal and is gone a moment later, so what counts is
+    // that nothing is left, not that every removal was this one.
+    private suspend fun removeLeftovers() {
+        val leftovers = containers()
+        if (leftovers.isEmpty()) return
+        var removed = docker.run(listOf("rm", "--force") + leftovers)
+
+        repeat(REMOVAL_CHECKS) {
+            val left = containers()
+            if (left.isEmpty()) {
+                log.info { "Leftover sessions removed: count=[${leftovers.size}]" }
+                return
+            }
+            delay(1.seconds)
+            removed = docker.run(listOf("rm", "--force") + left)
+        }
+        check(containers().isEmpty()) { "Leftover sessions could not be removed: ${removed.stderr}" }
+    }
+
+    /** How many containers of this namespace there are, for a command that must not run beside a server. */
+    suspend fun leftovers(): Int = containers().size
+
+    private suspend fun containers(): List<String> =
+        docker.run(listOf("ps", "--all", "--quiet", "--filter", "label=${spec.namespaceLabel}"))
+            .requireOk("Listing leftover sessions").text.lines().filter { it.isNotBlank() }
 
     override suspend fun network(): SandboxNetwork {
         if (!docker.run(listOf("network", "inspect", spec.network)).ok) {
@@ -77,26 +113,27 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
     }
 
     override suspend fun startSession(sandbox: Sandbox, home: HomeMount, image: String): SessionHandle {
-        val container = spec.container(sandbox.id)
-        // a container can survive a crash between its start and its registration; it is never reused.
-        docker.run(listOf("rm", "--force", container))
+        // and below a hundredth it reads no quota at all, which a record from before that was refused may ask for.
+        val bounded = sandbox.copy(resources = sandbox.resources.copy(cpus = sandbox.resources.cpus.coerceIn(MIN_CPUS, hostCpus)))
+        docker.run(spec.run(bounded, home, image), timeout = START_TIMEOUT).requireOk("Starting session ${sandbox.id}")
 
-        return try {
-            // inside the cleanup: a client killed at its timeout may leave the container the daemon made for it.
-            docker.run(spec.run(sandbox, home, image), timeout = START_TIMEOUT).requireOk("Starting session ${sandbox.id}")
-            // a container started in docker's `none` mode can never be connected afterward, so a `none`
-            // session starts on the network and is detached before anything runs in it; until then its
-            // address has no policy and reaches nothing.
-            if (sandbox.network == NetworkPolicy.None) {
-                detachNetwork(sandbox.id)
-                SessionHandle(container, address = null)
-            } else {
-                SessionHandle(container, address(sandbox.id))
-            }
-        } catch (e: Exception) {
-            withContext(NonCancellable) { docker.run(listOf("rm", "--force", container)) }
-            throw e
+        // a container started in docker's `none` mode can never be connected afterward, so a `none`
+        // session starts on the network and is detached before anything runs in it; until then its
+        // address has no policy and reaches nothing.
+        if (sandbox.network == NetworkPolicy.None) {
+            detachNetwork(sandbox.id)
+            return SessionHandle(address = null)
         }
+
+        return SessionHandle(address(sandbox.id))
+    }
+
+    override suspend fun freeze(sandbox: SandboxId) {
+        docker.run(spec.pause(sandbox)).requireOk("Pausing session $sandbox")
+    }
+
+    override suspend fun thaw(sandbox: SandboxId) {
+        docker.run(spec.unpause(sandbox)).requireOk("Resuming session $sandbox")
     }
 
     override suspend fun attachNetwork(sandbox: SandboxId): String {
@@ -135,14 +172,14 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
     }
 
     override suspend fun cpuMicros(sandbox: SandboxId): Long {
-        val stat = docker.run(spec.cpuStat(sandbox)).requireOk("Reading the cpu usage of session $sandbox").text
+        val stat = inside(spec.cpuStat(sandbox), timeout = COUNTER_TIMEOUT).requireOk("Reading the cpu usage of session $sandbox").text
         val usage = stat.lineSequence().firstOrNull { it.startsWith("usage_usec ") }?.substringAfter(' ')?.trim()?.toLongOrNull()
 
         return checkNotNull(usage) { "Session $sandbox reports no cpu usage" }
     }
 
     override suspend fun limitEvents(sandbox: SandboxId): LimitEvents {
-        val text = docker.run(spec.limitEvents(sandbox)).requireOk("Reading the limit events of session $sandbox").text
+        val text = inside(spec.limitEvents(sandbox), timeout = COUNTER_TIMEOUT).requireOk("Reading the limit events of session $sandbox").text
         val memory = text.substringBefore("\n--\n")
         val pids = text.substringAfter("\n--\n", "")
         fun counter(section: String, key: String): Long =
@@ -152,11 +189,27 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
     }
 
     override suspend fun signal(sandbox: SandboxId, exec: ExecId, signal: Signal) {
-        docker.run(spec.signal(sandbox, exec, signal)).requireOk("Signaling exec $exec")
+        inside(spec.signal(sandbox, exec, signal), timeout = COUNTER_TIMEOUT).requireOk("Signaling exec $exec")
+    }
+
+    /**
+     * Runs a helper in the session to its end. One held still while it is given its network takes none until that
+     * is done, which is a matter of waiting and not a session out of reach.
+     */
+    private suspend fun inside(args: List<String>, maxStdout: Int = DockerCli.DEFAULT_MAX_STDOUT, timeout: Duration = 2.minutes): DockerCli.Result {
+        var result = docker.run(args, maxStdout = maxStdout, timeout = timeout)
+
+        repeat(THAW_CHECKS) {
+            if (result.ok || PAUSED !in result.stderr) return result
+            delay(1.seconds)
+            result = docker.run(args, maxStdout = maxStdout, timeout = timeout)
+        }
+
+        return result
     }
 
     override suspend fun stat(sandbox: SandboxId, path: String, follow: Boolean): FileEntry {
-        val result = docker.run(spec.stat(sandbox, path, follow))
+        val result = inside(spec.stat(sandbox, path, follow))
         failOn(result, path)
         val fields = result.text.split(Char(0))
         check(fields.size >= 4) { "Unexpected stat output for $path" }
@@ -174,7 +227,7 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
     override suspend fun list(sandbox: SandboxId, path: String, maxEntries: Int): List<FileEntry> {
         val directory = stat(sandbox, path)
         requireValid(directory.type == EntryType.DIRECTORY) { "`$path` is not a directory" }
-        val result = docker.run(spec.list(sandbox, path), maxStdout = maxEntries * ENTRY_BYTES_ESTIMATE)
+        val result = inside(spec.list(sandbox, path), maxStdout = maxEntries * ENTRY_BYTES_ESTIMATE)
         failOn(result, path)
 
         // find prints five NUL-terminated fields per entry: sandbox, type, size, mtime, mode.
@@ -191,7 +244,7 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
     }
 
     override suspend fun readable(sandbox: SandboxId, path: String): Boolean {
-        val result = docker.run(spec.readable(sandbox, path))
+        val result = inside(spec.readable(sandbox, path))
         // `test` answers by exit code alone, so anything on stderr is docker failing, not its answer.
         if (!result.ok && result.stderr.isNotBlank()) failOn(result, path)
 
@@ -199,24 +252,24 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
     }
 
     override suspend fun read(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long, range: ByteRange?) =
-        streamOut(spec.read(sandbox, path, range), path, sink, maxBytes) { "`$path` grew past $maxBytes bytes while it was read" }
+        streamOut(sandbox, { spec.read(sandbox, path, it, range) }, path, sink, maxBytes) { "`$path` grew past $maxBytes bytes while it was read" }
 
     override suspend fun readArchive(sandbox: SandboxId, path: String, sink: OutputStream, maxBytes: Long) =
-        streamOut(spec.archiveOut(sandbox, path), path, sink, maxBytes) { "An archive of `$path` is larger than $maxBytes bytes" }
+        streamOut(sandbox, { spec.archiveOut(sandbox, path, it) }, path, sink, maxBytes) { "An archive of `$path` is larger than $maxBytes bytes" }
 
     override suspend fun write(sandbox: SandboxId, path: String, source: InputStream, maxBytes: Long): FileEntry {
         requireValid(path.trimEnd('/') != SandboxLayout.HOME && path.trimEnd('/').isNotEmpty()) { "`$path` cannot be replaced" }
         val temporaryName = ".regolith-upload-${UUID.randomUUID()}"
 
         try {
-            streamIn(spec.write(sandbox, path, temporaryName), path, source, maxBytes)
+            streamIn(sandbox, { spec.write(sandbox, path, temporaryName, it) }, path, source, maxBytes)
         } catch (e: Exception) {
             // nothing renames the temporary file of a body that failed or ran past its limit, so it goes.
             withContext(NonCancellable) { removeUpload(sandbox, path, temporaryName) }
             throw e
         }
 
-        val moved = docker.run(spec.move(sandbox, path, temporaryName))
+        val moved = inside(spec.move(sandbox, path, temporaryName))
         if (!moved.ok) {
             removeUpload(sandbox, path, temporaryName)
             failOn(moved, path)
@@ -226,10 +279,10 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
     }
 
     override suspend fun writeArchive(sandbox: SandboxId, path: String, source: InputStream, maxBytes: Long) =
-        streamIn(spec.archiveIn(sandbox, path), path, source, maxBytes)
+        streamIn(sandbox, { spec.archiveIn(sandbox, path, it) }, path, source, maxBytes)
 
     override suspend fun homeUsage(sandbox: SandboxId): HomeUsage {
-        val result = docker.run(spec.homeUsage(sandbox))
+        val result = inside(spec.homeUsage(sandbox))
         failOn(result, SandboxLayout.HOME)
         // block size, blocks, free blocks, blocks free to an unprivileged user.
         val fields = result.text.trim().split(' ').map { it.toLong() }
@@ -242,71 +295,162 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
 
     /**
      * Runs a helper that writes to its stdout and copies that into [sink], stopping it the moment more than
-     * [maxBytes] arrive. The helper never outlives the call: a client that goes away, a read past the bound
-     * and a cancel all end it.
+     * [maxBytes] arrive.
      */
-    private suspend fun streamOut(args: List<String>, path: String, sink: OutputStream, maxBytes: Long, tooLarge: () -> String) =
-        withContext(streams) {
-            val process = docker.start(args, stdin = false)
-
-            try {
-                supervised(process) {
-                    val stderr = async(drains) { quietly { DockerCli.drain(process.errorStream, MAX_STDERR).toString(StandardCharsets.UTF_8) } }
-                    var total = 0L
-                    process.inputStream.use { input ->
-                        val buffer = ByteArray(COPY_CHUNK)
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            total += count
-                            if (total > maxBytes) throw RegolithError.TooLarge(tooLarge())
-                            sink.write(buffer, 0, count)
-                        }
-                    }
-                    val code = process.onExit().await().exitValue()
-                    if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
-                }
-            } finally {
-                if (process.isAlive) process.destroyForcibly()
+    private suspend fun streamOut(
+        sandbox: SandboxId,
+        args: (transfer: String) -> List<String>,
+        path: String,
+        sink: OutputStream,
+        maxBytes: Long,
+        tooLarge: () -> String,
+    ) = transfer(sandbox, args, path, stdin = false) { process, patience ->
+        val stderr = async(drains) { quietly { DockerCli.drain(process.errorStream, MAX_STDERR).toString(StandardCharsets.UTF_8) } }
+        var total = 0L
+        patience.input(process.inputStream).use { input ->
+            val buffer = ByteArray(COPY_CHUNK)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > maxBytes) throw RegolithError.TooLarge(tooLarge())
+                sink.write(buffer, 0, count)
             }
         }
+        val code = patience.waiting { process.onExit().await().exitValue() }
+        if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
+    }
 
     /**
      * Runs a helper that reads its stdin and feeds it [source], refusing a body past [maxBytes]. A helper that
      * exits before the body ends explains why in its exit; one that exits cleanly anyway took less than it
      * was sent, which is a failure too.
      */
-    private suspend fun streamIn(args: List<String>, path: String, source: InputStream, maxBytes: Long) = withContext(streams) {
-        val process = docker.start(args, stdin = true)
+    private suspend fun streamIn(sandbox: SandboxId, args: (transfer: String) -> List<String>, path: String, source: InputStream, maxBytes: Long) =
+        transfer(sandbox, args, path, stdin = true) { process, patience ->
+            val stderr = async(drains) { quietly { DockerCli.drain(process.errorStream, MAX_STDERR).toString(StandardCharsets.UTF_8) } }
+            val stdout = async(drains) { quietly { DockerCli.drain(process.inputStream, 0).size.toString() } }
+            val delivered = copyBody(source, patience.output(process.outputStream), maxBytes)
+            val code = patience.waiting { process.onExit().await().exitValue() }
+            stdout.await()
+            // a writer that stopped taking the body, a full disk most often, explains itself in its exit.
+            if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
+            check(delivered) { "The writer of $path exited before the body ended" }
+        }
+
+    /**
+     * Runs a helper that streams, on a thread of its own, with [body] moving its data. The helper never
+     * outlives the call. It is a process of the sandbox user, so whatever runs in the sandbox can stop it, and
+     * it is given [TRANSFER_STALL] to move; and ending the docker client ends nothing in the container, so a
+     * helper let go of before it exited is killed there too.
+     */
+    private suspend fun transfer(
+        sandbox: SandboxId,
+        args: (transfer: String) -> List<String>,
+        path: String,
+        stdin: Boolean,
+        body: suspend CoroutineScope.(Process, Patience) -> Unit,
+    ) = withContext(streams) {
+        val id = UUID.randomUUID().toString()
+        val process = docker.start(args(id), stdin)
+        val patience = Patience()
+        var abandoned = false
 
         try {
-            supervised(process) {
-                val stderr = async(drains) { quietly { DockerCli.drain(process.errorStream, MAX_STDERR).toString(StandardCharsets.UTF_8) } }
-                val stdout = async(drains) { quietly { DockerCli.drain(process.inputStream, 0).size.toString() } }
-                val delivered = copyBody(source, process.outputStream, maxBytes)
-                val code = process.onExit().await().exitValue()
-                stdout.await()
-                // a writer that stopped taking the body, a full disk most often, explains itself in its exit.
-                if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
-                check(delivered) { "The writer of $path exited before the body ended" }
+            coroutineScope {
+                // the body blocks its thread on the process's pipes, where a cancel does not reach it: the
+                // client goes the moment the wait or the call is over, and the pipes with it. undispatched, so it is
+                // past its `try` before the body begins, and no cancel finds it not yet started.
+                val watch = launch(Dispatchers.Default, CoroutineStart.UNDISPATCHED) {
+                    try {
+                        patience.watch()
+                    } finally {
+                        if (process.isAlive) abandoned = true
+                        process.destroyForcibly()
+                    }
+                }
+                try {
+                    body(process, patience)
+                } finally {
+                    if (process.isAlive) abandoned = true
+                    // before the scope waits for its children: the drains block on the pipes and end only with them.
+                    watch.cancel()
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (patience.spent) throw RegolithError.Unavailable("Nothing moved for $TRANSFER_STALL while `$path` was being copied; the transfer was stopped")
+            throw e
         } finally {
-            if (process.isAlive) process.destroyForcibly()
-            runCatching { process.outputStream.close() }
+            if (stdin) runCatching { process.outputStream.close() }
+            if (abandoned) withContext(NonCancellable) { killTransfer(sandbox, id) }
+        }
+    }
+
+    private suspend fun killTransfer(sandbox: SandboxId, id: String) {
+        try {
+            val result = inside(spec.killTransfer(sandbox, id), timeout = COUNTER_TIMEOUT)
+            if (!result.ok) log.warn { "A file helper may still run in its session: sandbox=[$sandbox] ${result.stderr}" }
+        } catch (e: RegolithError.Unavailable) {
+            log.warn { "A file helper may still run in its session: sandbox=[$sandbox] ${e.message}" }
         }
     }
 
     /**
-     * Runs [body] beside the drains of [process]. A body that fails, or is canceled, ends the process before
-     * the scope waits for its children: the drains block on the process's pipes and end only with it.
+     * How long a transfer has waited on its helper, and the end of that wait. Only the helper's side counts:
+     * the client at the other end may be as slow as its link.
      */
-    private suspend fun <T> supervised(process: Process, body: suspend CoroutineScope.() -> T): T = coroutineScope {
-        var finished = false
+    private class Patience {
+        @Volatile
+        private var since: Long? = null
 
-        try {
-            body().also { finished = true }
-        } finally {
-            if (!finished) process.destroyForcibly()
+        @Volatile
+        var spent = false
+            private set
+
+        inline fun <T> waiting(block: () -> T): T {
+            begin()
+            try {
+                return block()
+            } finally {
+                end()
+            }
+        }
+
+        fun begin() {
+            since = System.nanoTime()
+        }
+
+        fun end() {
+            since = null
+        }
+
+        /** Returns once the wait has been too long; the caller ends the process. */
+        suspend fun watch() {
+            while (true) {
+                delay(TRANSFER_STALL / 10)
+                val waited = since?.let { System.nanoTime() - it } ?: continue
+                if (waited < TRANSFER_STALL.inWholeNanoseconds) continue
+                spent = true
+                return
+            }
+        }
+
+        fun input(stream: InputStream): InputStream = object : FilterInputStream(stream) {
+            override fun read(): Int = waiting { super.read() }
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int = waiting { super.read(buffer, offset, length) }
+        }
+
+        fun output(stream: OutputStream): OutputStream = object : OutputStream() {
+            override fun write(byte: Int) = waiting { stream.write(byte) }
+
+            override fun write(buffer: ByteArray, offset: Int, length: Int) = waiting { stream.write(buffer, offset, length) }
+
+            override fun flush() = waiting { stream.flush() }
+
+            override fun close() = waiting { stream.close() }
         }
     }
 
@@ -336,13 +480,13 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
 
     private suspend fun removeUpload(sandbox: SandboxId, path: String, temporaryName: String) {
         val directory = path.substringBeforeLast('/', SandboxLayout.HOME).ifEmpty { "/" }
-        docker.run(spec.delete(sandbox, "$directory/$temporaryName", recursive = false, directory = false))
+        inside(spec.delete(sandbox, "$directory/$temporaryName", recursive = false, directory = false))
     }
 
     override suspend fun tree(sandbox: SandboxId, path: String, maxFiles: Int): List<TreeFile> {
         val directory = stat(sandbox, path)
         requireValid(directory.type == EntryType.DIRECTORY) { "`$path` is not a directory" }
-        val result = docker.run(spec.tree(sandbox, path), maxStdout = maxFiles * TREE_BYTES_ESTIMATE)
+        val result = inside(spec.tree(sandbox, path), maxStdout = maxFiles * TREE_BYTES_ESTIMATE)
         failOn(result, path)
 
         // find prints two NUL-terminated fields per file: size and the path relative to the directory.
@@ -351,35 +495,28 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
         }
     }
 
-    override suspend fun copyOut(sandbox: SandboxId, path: String, destination: Path, bounds: SnapshotBounds) = withContext(streams) {
-        destination.createDirectories()
-        val process = docker.start(spec.copyOut(sandbox, path), stdin = false)
-
-        try {
-            supervised(process) {
-                val stderr = async(drains) { quietly { DockerCli.drain(process.errorStream, MAX_STDERR).toString(StandardCharsets.UTF_8) } }
-                val ended = try {
-                    process.inputStream.use { TarSnapshot.unpack(it, destination, bounds) }
-                    true
-                } catch (e: EOFException) {
-                    // the writer stopped before the end of the archive: its exit explains why, below.
-                    log.debug(e) { "Snapshot of $path ended early" }
-                    false
-                }
-                val code = process.onExit().await().exitValue()
-                if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
-                check(ended) { "The snapshot of $path ended before its archive did" }
+    override suspend fun copyOut(sandbox: SandboxId, path: String, destination: Path, bounds: SnapshotBounds) =
+        transfer(sandbox, { spec.archiveOut(sandbox, path, it) }, path, stdin = false) { process, patience ->
+            destination.createDirectories()
+            val stderr = async(drains) { quietly { DockerCli.drain(process.errorStream, MAX_STDERR).toString(StandardCharsets.UTF_8) } }
+            val ended = try {
+                patience.input(process.inputStream).use { TarSnapshot.unpack(it, destination, bounds) }
+                true
+            } catch (e: EOFException) {
+                // the writer stopped before the end of the archive: its exit explains why, below.
+                log.debug(e) { "Snapshot of $path ended early" }
+                false
             }
-        } finally {
-            if (process.isAlive) process.destroyForcibly()
+            val code = patience.waiting { process.onExit().await().exitValue() }
+            if (code != 0) failOn(DockerCli.Result(code, ByteArray(0), stderr.await()), path)
+            check(ended) { "The snapshot of $path ended before its archive did" }
         }
-    }
 
     override suspend fun delete(sandbox: SandboxId, path: String, recursive: Boolean) {
-        val trimmed = path.trimEnd('/')
-        requireValid(trimmed.isNotEmpty() && trimmed != SandboxLayout.HOME) { "`$path` cannot be deleted" }
+        // by where the text leads, `..` and all: the home goes with its sandbox and never on its own.
+        requireValid(!Path.of(SandboxLayout.HOME).startsWith(Path.of(path).normalize())) { "`$path` cannot be deleted" }
         val entry = stat(sandbox, path)
-        val result = docker.run(spec.delete(sandbox, path, recursive, directory = entry.type == EntryType.DIRECTORY))
+        val result = inside(spec.delete(sandbox, path, recursive, directory = entry.type == EntryType.DIRECTORY))
         failOn(result, path)
     }
 
@@ -389,6 +526,10 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
         throw when {
             "No such container" in reason || "is not running" in reason ->
                 RegolithError.Unavailable("The session ended while `$path` was being accessed")
+            // a process of the sandbox could not be started at all: its process limit is full, most often.
+            PAUSED in reason -> RegolithError.Unavailable("The session is being given its network; try again shortly")
+            "OCI runtime exec failed" in reason || "unable to start container process" in reason ->
+                RegolithError.Unavailable("Nothing more can be started in the session; stop the sandbox and try again")
             "No such file or directory" in reason -> RegolithError.NotFound("`$path` does not exist")
             "Permission denied" in reason -> RegolithError.Invalid("Permission denied: `$path`")
             // the root of a sandbox is read-only, and the shell's word for a parent it cannot make a file in.
@@ -396,6 +537,8 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
                 RegolithError.Invalid("`$path` cannot be written: only the home and /tmp take files")
             // mkdir's words for a directory to unpack into that is a file.
             "Not a directory" in reason || "Is a directory" in reason || "File exists" in reason ->
+                RegolithError.Invalid(reason.lineSequence().first())
+            "File name too long" in reason || "Too many levels of symbolic links" in reason || "refusing to remove" in reason ->
                 RegolithError.Invalid(reason.lineSequence().first())
             "Directory not empty" in reason -> RegolithError.Conflict("`$path` is not empty; delete it recursively")
             // gnu tar's words for a tree written under it: the snapshot is not one moment, so it is refused.
@@ -464,6 +607,19 @@ class DockerRuntime(private val docker: DockerCli, private val spec: ContainerSp
         // the drains a transfer waits on run apart from it: on the same view, transfers holding every thread
         // would wait forever on drains that never get one.
         val drains = Dispatchers.IO.limitedParallelism(MAX_STREAMS * 2)
+
+        const val MIN_CPUS = 0.01
+        const val REMOVAL_CHECKS = 10
+
+        /** Docker's word for why it starts nothing in a container held still, and how many seconds to wait for its end. */
+        const val PAUSED = "is paused"
+        const val THAW_CHECKS = 90
+
+        /** How long a transfer waits on a helper that neither takes nor gives a byte. */
+        val TRANSFER_STALL = 1.minutes
+
+        /** Reading a counter or sending a signal is instant, unless the session keeps it from being so. */
+        val COUNTER_TIMEOUT = 15.seconds
 
         /** A pull runs in the background, so it may take as long as a large image needs. */
         val PULL_TIMEOUT = 20.minutes

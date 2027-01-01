@@ -1,6 +1,8 @@
 package io.reified.regolith.server.output
 
 import io.reified.regolith.server.domain.RegolithError
+import io.reified.regolith.server.domain.requireValid
+import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -53,13 +55,13 @@ object OutputLog {
             var payloadTotal = 0
             val header = ByteArray(HEADER_BYTES)
             while (position < limit) {
+                // an offset in the middle of a frame can leave less than a header, or less than it promises.
+                val room = limit - position - HEADER_BYTES
                 raf.seek(position)
-                raf.readFully(header)
-                val kind = FrameKind.of(header[1])
+                if (room >= 0) raf.readFully(header)
+                val kind = FrameKind.of(header[1]).takeIf { room >= 0 && header[0] == MAGIC }
                 val length = ByteBuffer.wrap(header, 2, 4).int
-                if (header[0] != MAGIC || kind == null || length !in 0..MAX_PAYLOAD) {
-                    throw RegolithError.Invalid("Offset $offset does not start an output frame")
-                }
+                requireValid(kind != null && length in 0..minOf(room, MAX_PAYLOAD.toLong())) { "Offset $offset does not start an output frame" }
                 if (frames.isNotEmpty() && payloadTotal + length > maxPayloadBytes) break
                 val payload = ByteArray(length)
                 raf.readFully(payload)
@@ -125,7 +127,11 @@ object OutputLog {
  * Output fills the log from the start until only [tailBytes] of the budget remain. From then on the
  * newest [tailBytes] are kept in memory, and [finish] writes a gap frame followed by that tail, so a
  * long run keeps both how it started and how it ended. While a run is past the cap, live readers see
- * nothing new until it finishes; [truncated] tells them why.
+ * nothing new until it finishes; [truncated] tells them why. A tail that turns out to have dropped nothing
+ * is written without a gap, and the log is whole after all.
+ *
+ * The first write that fails is the last: [end] stays just past the last frame that is whole in the file,
+ * whichever stream it came from, and everything after it is dropped and said to be by [truncated].
  */
 class OutputLogWriter(
     private val out: OutputStream,
@@ -149,11 +155,12 @@ class OutputLogWriter(
     private var tailSize = 0L
     private var dropped = 0L
     private var finished = false
+    private var broken = false
 
     fun append(kind: FrameKind, bytes: ByteArray, length: Int = bytes.size) {
         check(!finished) { "The log is finished" }
         require(kind != FrameKind.GAP) { "Gap frames are written by the log itself" }
-        if (length == 0) return
+        if (length == 0 || broken) return
         val pending = (carry.remove(kind) ?: EMPTY) + bytes.copyOf(length)
         val complete = Utf8.completePrefix(pending)
         if (complete < pending.size) carry[kind] = pending.copyOfRange(complete, pending.size)
@@ -163,14 +170,15 @@ class OutputLogWriter(
     /** Flushes held-back bytes and writes the gap and the tail, if the cap was reached. */
     fun finish() {
         if (finished) return
+        finished = true
+        if (broken) return
         for ((kind, bytes) in carry.entries.toList()) emitText(kind, String(bytes, StandardCharsets.UTF_8))
         carry.clear()
-        finished = true
         if (!truncated) return
-        writeFrame(FrameKind.GAP, dropped.toString().toByteArray(StandardCharsets.US_ASCII))
+        if (dropped > 0) writeFrame(FrameKind.GAP, dropped.toString().toByteArray(StandardCharsets.US_ASCII))
         for ((kind, payload) in tail) writeFrame(kind, payload)
         tail.clear()
-        out.flush()
+        truncated = dropped > 0
     }
 
     private fun emitText(kind: FrameKind, text: String) {
@@ -189,7 +197,6 @@ class OutputLogWriter(
 
         if (!truncated && end + size <= maxBytes - tailBytes - GAP_RESERVE) {
             writeFrame(kind, payload)
-            out.flush()
             return
         }
 
@@ -216,8 +223,17 @@ class OutputLogWriter(
 
     private fun writeFrame(kind: FrameKind, payload: ByteArray) {
         val header = ByteBuffer.allocate(OutputLog.HEADER_BYTES).put(OutputLog.MAGIC).put(kind.code).putInt(payload.size)
-        out.write(header.array())
-        out.write(payload)
+
+        try {
+            out.write(header.array())
+            out.write(payload)
+            out.flush()
+        } catch (e: IOException) {
+            // part of the frame may be in the file, so nothing can follow it at an offset that means anything.
+            broken = true
+            truncated = true
+            throw e
+        }
         end += OutputLog.HEADER_BYTES + payload.size
     }
 

@@ -12,6 +12,7 @@ import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.install
 import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.plugins.contentnegotiation.ContentTypeWithQuality
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.path
 import io.ktor.server.response.respond
@@ -20,7 +21,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import io.reified.regolith.protocol.CheckInfo
 import io.reified.regolith.protocol.ErrorBody
 import io.reified.regolith.protocol.ErrorCodes
@@ -35,6 +36,7 @@ import io.reified.regolith.server.domain.ExecId
 import io.reified.regolith.server.domain.RegolithError
 import io.reified.regolith.server.domain.SandboxId
 import io.reified.regolith.server.domain.SnapshotId
+import io.reified.regolith.server.domain.requireValid
 import io.ktor.server.request.receiveChannel
 import kotlinx.io.readByteArray
 import kotlinx.serialization.KSerializer
@@ -47,7 +49,12 @@ private val log = KotlinLogging.logger {}
 
 /** Installs the `/v1` API over [services]. */
 fun Application.regolithApi(services: Services) {
-    install(ContentNegotiation) { json(RegolithJson.strict) }
+    install(ContentNegotiation) {
+        json(RegolithJson.strict)
+        // json is all there is, whatever a client says it accepts: refusing it after the call was carried out
+        // would leave it not knowing what it had started.
+        accept { _, accepted -> accepted + ContentTypeWithQuality(ContentType.Application.Json) }
+    }
     install(SSE)
     install(BearerAuth) { token = services.config.token }
     install(StatusPages) {
@@ -167,11 +174,17 @@ private const val MAX_JSON_BYTES = 1024 * 1024
 
 /** Reads a JSON body with a size cap; an empty body yields [empty], or fails when there is none. */
 internal suspend fun <T> ApplicationCall.jsonBody(serializer: KSerializer<T>, empty: T? = null): T {
-    val bytes = receiveChannel().readRemaining(MAX_JSON_BYTES + 1L).readByteArray()
+    val bytes = receiveChannel().readBuffer(MAX_JSON_BYTES + 1L).readByteArray()
     if (bytes.size > MAX_JSON_BYTES) throw RegolithError.TooLarge("JSON bodies are limited to $MAX_JSON_BYTES bytes")
-    if (bytes.isEmpty()) return empty ?: throw RegolithError.Invalid("A JSON body is required")
+    if (bytes.isEmpty() && empty != null) return empty
+    requireValid(bytes.isNotEmpty()) { "A JSON body is required" }
 
-    return RegolithJson.strict.decodeFromString(serializer, bytes.decodeToString())
+    return try {
+        RegolithJson.strict.decodeFromString(serializer, bytes.decodeToString())
+    } catch (e: IllegalArgumentException) {
+        // malformed json, and a value its own type refuses, such as a time that is none.
+        throw RegolithError.Invalid("Malformed request: ${e.message.orEmpty().lineSequence().first()}")
+    }
 }
 
 internal fun ApplicationCall.sandboxId(): SandboxId = SandboxId.parse(parameters["id"].orEmpty())

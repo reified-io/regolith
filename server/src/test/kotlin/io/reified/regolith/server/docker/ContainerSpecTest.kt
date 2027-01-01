@@ -49,7 +49,8 @@ class ContainerSpecTest {
         assertEquals(listOf("0.50"), args.valueAfter("--cpus"))
         assertEquals(listOf("regolith-sandboxes"), args.valueAfter("--network"))
         assertEquals(listOf("type=volume,src=regolith-$name-home,dst=/home/sandbox"), args.valueAfter("--mount"))
-        assertTrue("GREETING=hello world" in args.valueAfter("--env"))
+        // the server's helpers run in this container too, and would take a variable such as LD_PRELOAD from it.
+        assertTrue(args.valueAfter("--env").none { it.startsWith("GREETING") }, "the caller's environment belongs to its commands")
         assertEquals(listOf("example/sandbox:1", "infinity"), args.takeLast(2))
         assertTrue(args.none { "docker.sock" in it || it == "--privileged" || it == "--cap-add" })
         assertEquals(listOf("net.ipv6.conf.all.disable_ipv6=1", "net.ipv6.conf.default.disable_ipv6=1"), args.valueAfter("--sysctl"))
@@ -60,7 +61,7 @@ class ContainerSpecTest {
     // the daemon would read as root: a snapshot comes from a process the sandbox user runs, and no other way
     @Test
     fun `a snapshot leaves the session as a tar stream written by the sandbox user`() {
-        val args = spec.copyOut(name, "/home/sandbox/dist")
+        val args = spec.archiveOut(name, "/home/sandbox/dist", "t1")
 
         assertEquals("exec", args.first())
         assertEquals(listOf("1000:1000"), args.valueAfter("--user"))
@@ -108,8 +109,7 @@ class ContainerSpecTest {
         val id = ExecId.random()
         val args = spec.signal(name, id, Signal.KILL)
 
-        assertEquals(listOf(id.value, "KILL"), args.takeLast(2))
-        assertTrue(args.any { "REGOLITH_EXEC_ID=\$1" in it })
+        assertEquals(listOf("REGOLITH_EXEC_ID=$id", "KILL"), args.takeLast(2))
     }
 
     // the sandbox images put a directory of the home first on the path, and a command can write there
@@ -118,19 +118,25 @@ class ContainerSpecTest {
         val helpers = listOf(
             spec.stat(name, "/home/sandbox/a"),
             spec.list(name, "/home/sandbox"),
-            spec.read(name, "/home/sandbox/a"),
-            spec.write(name, "/home/sandbox/a", ".tmp"),
+            spec.read(name, "/home/sandbox/a", "t1"),
+            spec.write(name, "/home/sandbox/a", ".tmp", "t1"),
             spec.move(name, "/home/sandbox/a", ".tmp"),
             spec.delete(name, "/home/sandbox/a", recursive = false, directory = false),
             spec.tree(name, "/home/sandbox/dist"),
-            spec.copyOut(name, "/home/sandbox/dist"),
+            spec.archiveOut(name, "/home/sandbox/dist", "t1"),
+            spec.archiveIn(name, "/home/sandbox/dist", "t1"),
+            spec.killTransfer(name, "t1"),
             spec.cpuStat(name),
             spec.limitEvents(name),
             spec.signal(name, ExecId.random(), Signal.TERM),
         )
 
         for (args in helpers) {
-            assertEquals(listOf("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"), args.valueAfter("--env"), args.toString())
+            assertEquals(
+                listOf("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+                args.valueAfter("--env").filterNot { it == "REGOLITH_TRANSFER_ID=t1" },
+                args.toString(),
+            )
         }
         val command = spec.exec(name, ExecSpec(ExecId.random(), ExecCommand.Shell("ls"), "/home/sandbox", emptyMap(), stdin = false))
         assertTrue(command.valueAfter("--env").none { it.startsWith("PATH=") }, "a caller's command keeps the sandbox's own path")
@@ -139,9 +145,9 @@ class ContainerSpecTest {
     @Test
     fun `a path is always an argument, never part of a script`() {
         val path = "/home/sandbox/\$(reboot); ls"
-        assertEquals(path, spec.write(name, path, ".tmp").takeLast(2).first())
+        assertEquals(path, spec.write(name, path, ".tmp", "t1").takeLast(2).first())
         // dd takes the path inside one argument of its own, still never through a shell.
-        val read = spec.read(name, path)
+        val read = spec.read(name, path, "t1")
         assertTrue("if=$path" in read && "/bin/sh" !in read, read.toString())
         assertEquals(path, spec.delete(name, path, recursive = true, directory = true).last())
     }

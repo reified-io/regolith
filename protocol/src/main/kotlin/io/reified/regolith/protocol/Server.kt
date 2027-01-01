@@ -45,6 +45,8 @@ public data class ServerLimits(
     val unattendedCpuSeconds: Int,
     /** How many snapshots one sandbox keeps; `0` from a server that takes none. */
     val maxSnapshots: Int = 0,
+    /** How many commands one sandbox runs at once; past it a start is `busy`. `0` from a server that does not say. */
+    val maxExecsPerSandbox: Int = 0,
 )
 
 @Serializable

@@ -43,6 +43,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedOutputStream
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
@@ -128,7 +129,7 @@ class Execs(
     private val running = ConcurrentHashMap<ExecId, Running>()
 
     // finished execs whose outcome could not be written: answered from here, so an exec never reads as running
-    // on disk after it was reported finished, until the next start closes their records.
+    // on disk after it was reported finished, until [recordPending] gets them written.
     private val unrecorded = ConcurrentHashMap<ExecId, Exec>()
 
     // a pump blocks a thread for the whole life of its command, two per command; on a dispatcher of their own
@@ -139,7 +140,10 @@ class Execs(
     // a write to stdin blocks for as long as the command does not read it, which may be its whole life.
     private val stdinThreads = Dispatchers.IO.limitedParallelism(config.maxSessions * config.limits.maxExecsPerSandbox)
 
-    /** Closes records a previous run left unfinished; their commands died with its sessions. */
+    /**
+     * Closes records a previous run left unfinished; their commands died with its sessions. One past the
+     * output cap had its tail in memory only, which is why its record said so the moment it got there.
+     */
     suspend fun recover(sandboxes: List<Sandbox>) {
         for (sandbox in sandboxes) {
             for (exec in store.execs(sandbox.id).filter { !it.finished }) {
@@ -189,7 +193,8 @@ class Execs(
             val lease = lease()
 
             try {
-                launch(exec, lease)
+                // one step from the record to the follower: a command canceled out of in between would run on unseen.
+                withContext(NonCancellable) { launch(exec, lease) }
             } catch (e: Exception) {
                 lease.close()
                 throw e
@@ -208,7 +213,9 @@ class Execs(
         val writer = OutputLogWriter(out, config.limits.maxOutputBytes, TAIL_BYTES)
         val process = try {
             store.save(exec)
-            runtime.exec(exec.sandbox, ExecSpec(exec.id, exec.command, exec.cwd, exec.env, exec.stdin))
+            // the sandbox's own variables are the command's alone: on the container they would reach the
+            // server's helpers too, where one such as LD_PRELOAD decides what a helper does.
+            runtime.exec(exec.sandbox, ExecSpec(exec.id, exec.command, exec.cwd, lease.session.env + exec.env, exec.stdin))
         } catch (e: Exception) {
             withContext(NonCancellable) {
                 withContext(Dispatchers.IO) { out.close() }
@@ -228,7 +235,7 @@ class Execs(
     suspend fun get(sandbox: SandboxId, id: ExecId): Exec =
         running(sandbox, id)?.let(::view)
             ?: unrecorded[id]?.takeIf { it.sandbox == sandbox }
-            ?: store.execs(sandbox).firstOrNull { it.id == id }
+            ?: store.exec(sandbox, id)
             ?: throw RegolithError.NotFound("Exec `$id` does not exist in sandbox `$sandbox`")
 
     fun stdinOpen(id: ExecId): Boolean = running[id]?.stdinOpen ?: false
@@ -269,7 +276,12 @@ class Execs(
             val exec = get(sandbox, id)
             Triple(exec, exec.outputEnd, true)
         }
-        val frames = withContext(Dispatchers.IO) { OutputLog.read(file, offset, limit, maxBytes) }
+        val frames = try {
+            withContext(Dispatchers.IO) { OutputLog.read(file, offset, limit, maxBytes) }
+        } catch (_: FileNotFoundException) {
+            // the sandbox was deleted, or the exec pruned, while this read waited.
+            throw RegolithError.NotFound("Exec `$id` does not exist in sandbox `$sandbox`")
+        }
         val next = frames.lastOrNull()?.end ?: offset
         val complete = finished && next == limit
 
@@ -290,6 +302,8 @@ class Execs(
 
     suspend fun writeStdin(sandbox: SandboxId, id: ExecId, bytes: ByteArray, close: Boolean) {
         val run = running(sandbox, id)
+        // one that never was is not found; one that ended has nothing to write to.
+        if (run == null) get(sandbox, id)
         val stdin = run?.process?.stdin
         conflictUnless(run != null) { "Exec `$id` is not running" }
         conflictUnless(stdin != null) { "Exec `$id` was started without stdin" }
@@ -372,8 +386,9 @@ class Execs(
             terminate(run)
             withTimeoutOrNull(KILL_WAIT) { run.process.awaitExit() }
         }
-        // read when the command ends: a stop that comes after it did not end it.
+        // both read when the command ends: a stop or a cancel that comes after it did not end it.
         var interruptedBy = run.session.endReason
+        val canceled = run.canceled
         // a detached child inherits the pipes and can hold them open forever, so output gets a short
         // window to drain after the command itself has ended.
         withTimeoutOrNull(DRAIN) { pumps.joinAll() }
@@ -381,15 +396,16 @@ class Execs(
         pumps.joinAll()
 
         // one that was canceled or timed out already says why, even when ending it took the container down.
-        val failed = code != null && code != 0 && interruptedBy == null && !run.canceled && !timedOut
+        val failed = code != null && code != 0 && interruptedBy == null && !canceled && !timedOut
         val limitsAtEnd = if (failed) limitEventsOrNull(exec.sandbox) else null
-        // whoever ended that session — this command, a neighbor that saw it first, or the sweep — the reason is the same.
-        if (failed) endIfSessionFailed(run, checkNotNull(code), limitsAtEnd)?.let { reason -> interruptedBy = run.session.endReason ?: reason }
+        // whoever ended a session that failed — this command, a neighbor that saw it first, or the sweep — the
+        // reason is the same; one stopped for another reason since took its container with it, not this command.
+        if (failed) interruptedBy = endIfSessionFailed(run, checkNotNull(code), limitsAtEnd)?.takeIf { it in SESSION_FAILURES }
         if (run.endedItsSession) interruptedBy = null
 
         return when {
             interruptedBy != null -> ExecOutcome.Interrupted(interruptedBy)
-            run.canceled -> ExecOutcome.Canceled
+            canceled -> ExecOutcome.Canceled
             timedOut || code == null -> ExecOutcome.TimedOut
             code == 0 -> ExecOutcome.Exited(0)
             else -> ExecOutcome.Exited(code, exitCause(run, limitsAtEnd))
@@ -398,6 +414,7 @@ class Execs(
 
     private suspend fun finish(run: Running, outcome: ExecOutcome, closeLog: () -> Unit) {
         val exec = run.exec
+        var done = exec
 
         try {
             run.process.detach()
@@ -412,8 +429,7 @@ class Execs(
                 runCatching { closeLog() }
                 run.writer.end to run.writer.truncated
             }
-            val done = exec.copy(finishedAt = clock.now(), outcome = outcome, outputEnd = end, outputTruncated = truncated)
-            run.exec = done
+            done = exec.copy(finishedAt = clock.now(), outcome = outcome, outputEnd = end, outputTruncated = truncated)
             run.stdinOpen = false
             try {
                 store.save(done)
@@ -422,15 +438,35 @@ class Execs(
                 throw e
             }
         } catch (e: Exception) {
-            // the record stays unfinished on disk, and the next start closes it as interrupted.
-            log.error(e) { "Recording an exec's outcome failed: exec=[${exec.id}]" }
+            log.error(e) { "Recording an exec's outcome failed; it is tried again: exec=[${exec.id}]" }
         } finally {
             // the lease goes first: whoever sees the exec finished must also find its session idle.
             running.remove(exec.id)
             run.lease.close()
-            run.done.complete(run.exec)
+            run.exec = done
+            run.done.complete(done)
             run.progress.value = Progress(run.writer.end, run.writer.truncated, finished = true)
             log.info { "Exec finished: sandbox=[${exec.sandbox}] exec=[${exec.id}] outcome=[$outcome]" }
+        }
+    }
+
+    /** Suspends until no command is running and every outcome there is has been recorded, or tried. */
+    suspend fun awaitIdle() {
+        for (run in running.values) run.done.await()
+    }
+
+    /**
+     * Writes the outcomes that could not be written when their commands ended; the sweep calls it. One whose
+     * sandbox is gone meanwhile has nowhere to go, and the store drops it.
+     */
+    suspend fun recordPending() {
+        for (exec in unrecorded.values) {
+            try {
+                store.save(exec)
+                unrecorded.remove(exec.id)
+            } catch (e: IOException) {
+                log.warn { "An exec's outcome still cannot be recorded: exec=[${exec.id}] ${e.message}" }
+            }
         }
     }
 
@@ -483,31 +519,41 @@ class Execs(
 
     /**
      * Copies one stream into the log. A log that cannot be written any more does not stop the reading: a
-     * pipe nobody reads would stall the command, so the rest is drained and dropped.
+     * pipe nobody reads would stall the command, so the rest is drained and the log drops it.
      */
     private suspend fun pump(run: Running, kind: FrameKind, stream: InputStream) {
         val buffer = ByteArray(READ_CHUNK)
-        var recording = true
 
         try {
             while (true) {
                 val count = runInterruptible { stream.read(buffer) }
                 if (count < 0) break
-                if (recording) recording = record(run, kind, buffer, count)
+                record(run, kind, buffer, count)
             }
         } catch (_: IOException) {
             // the stream was closed by detach; whatever arrived before that is already recorded.
         }
     }
 
-    private suspend fun record(run: Running, kind: FrameKind, buffer: ByteArray, count: Int): Boolean = run.writeLock.withLock {
+    private suspend fun record(run: Running, kind: FrameKind, buffer: ByteArray, count: Int) = run.writeLock.withLock {
+        val whole = !run.writer.truncated
+
         try {
             run.writer.append(kind, buffer, count)
-            run.progress.value = Progress(run.writer.end, run.writer.truncated, finished = false)
-            true
         } catch (e: IOException) {
             log.error(e) { "Writing output failed, the rest is dropped: exec=[${run.exec.id}]" }
-            false
+        }
+        run.progress.value = Progress(run.writer.end, run.writer.truncated, finished = false)
+        if (whole && run.writer.truncated) recordTruncated(run)
+    }
+
+    // from here the newest output is in memory only, so a server that dies leaves a log that ends early: the
+    // record says so now, since nothing could tell afterward. under the log's lock, ahead of the final record.
+    private suspend fun recordTruncated(run: Running) {
+        try {
+            store.save(run.exec.copy(outputTruncated = true))
+        } catch (e: IOException) {
+            log.warn { "Recording that output was cut failed: exec=[${run.exec.id}] ${e.message}" }
         }
     }
 
@@ -515,17 +561,34 @@ class Execs(
      * Signals the exec's processes, then kills them after the grace period. The signal is a script run inside
      * the session, so when even that cannot start — its pids limit full, or its container gone — the
      * processes are out of reach, and ending the session is the only way left to stop them.
+     *
+     * A command that ends within the grace period may leave descendants that did not, so the kill still comes,
+     * after the exec is done: nothing waits for it. A command that survives the kill shed the marker it is
+     * found by, and is let go of: the session's end is what stops it.
      */
     private suspend fun terminate(run: Running) {
         val exec = run.exec
-        val reached = signal(exec, Signal.TERM) &&
-            (withTimeoutOrNull(GRACE) { run.process.awaitExit() } != null || signal(exec, Signal.KILL))
 
-        if (!reached) {
-            val reason = if (exited(exec.sandbox)) StopReason.CONTAINER_EXITED else StopReason.UNRESPONSIVE
-            run.endedItsSession = true
-            endUnreachable(exec.sandbox, run.session, reason)
+        if (signal(exec, Signal.TERM)) {
+            if (withTimeoutOrNull(GRACE) { run.process.awaitExit() } != null) {
+                scope.launch {
+                    delay(GRACE)
+                    if (sandboxes.holds(exec.sandbox, run.session) && !signal(exec, Signal.KILL)) endOutOfReach(run)
+                }
+                return
+            }
+            if (signal(exec, Signal.KILL)) {
+                if (withTimeoutOrNull(KILL_WAIT) { run.process.awaitExit() } == null) run.process.detach()
+                return
+            }
         }
+        run.endedItsSession = true
+        endOutOfReach(run)
+    }
+
+    private suspend fun endOutOfReach(run: Running) {
+        val sandbox = run.exec.sandbox
+        endUnreachable(sandbox, run.session, if (exited(sandbox)) StopReason.CONTAINER_EXITED else StopReason.UNRESPONSIVE)
     }
 
     private suspend fun signal(exec: Exec, signal: Signal): Boolean = try {
@@ -598,6 +661,9 @@ class Execs(
         const val TAIL_BYTES = 256 * 1024
         val GRACE = 5.seconds
         val KILL_WAIT = 5.seconds
+
+        /** The ends of a session that are the session's own failure, which takes its commands with it. */
+        val SESSION_FAILURES = setOf(StopReason.CONTAINER_EXITED, StopReason.UNRESPONSIVE)
         val DRAIN = 2.seconds
 
         // an exit status above this is 128 and the signal that killed the process.
@@ -614,8 +680,15 @@ fun resolvePath(raw: String): String {
     requireValid(raw.isNotBlank()) { "The path is empty" }
     requireValid(raw.length <= MAX_PATH_CHARS) { "The path is longer than $MAX_PATH_CHARS characters" }
     requireValid('\u0000' !in raw) { "The path contains NUL" }
+    val absolute = if (raw.startsWith('/')) raw else "${SandboxLayout.HOME}/$raw"
 
-    return if (raw.startsWith('/')) raw else "${SandboxLayout.HOME}/$raw"
+    val parts = absolute.split('/').filter { it.isNotEmpty() && it != "." }
+    // a slash at the end asks for what a symlink leads to rather than for the link.
+    val directory = parts.isNotEmpty() && (absolute.endsWith("/") || absolute.endsWith("/."))
+
+    // `//` and `/.` name nothing of their own. `..` stays: after a symlink it is not where the text says, and
+    // only the sandbox knows.
+    return parts.joinToString("/", prefix = "/", postfix = if (directory) "/" else "")
 }
 
 private const val MAX_PATH_CHARS = 4096

@@ -29,6 +29,9 @@ exec 9>/storage/lock
 flock -x 9
 image=/storage/home.ext4
 
+# under the lock nothing else is copying, so a half-made file is one whose maker was killed.
+rm -f /storage/home.new /storage/snapshots/*.new
+
 snapshot_id() {
   [[ "${1:-}" =~ ^[0-9a-f]{32}$ ]] || exit 2
   echo "$1"
@@ -61,12 +64,24 @@ room() {
   }
 }
 
+# FILE renamed to TARGET once it is whole on the disk: a power cut then leaves the old file or the new one,
+# and never the new name on blocks that were not written yet.
+settle() {
+  sync "$1"
+  mv "$1" "$2"
+  sync "$(dirname "$2")"
+}
+
 # the home made anew from a snapshot, preallocated the way prepare makes a fresh one.
 materialize() {
   local source="$1" size
   size=$(stat -c %s "$source")
   trap 'rm -f /storage/home.new' EXIT
-  rm -f /storage/home.new
+  # the home it replaces is somebody's files, so what replaces it is at least a filesystem.
+  dumpe2fs -h "$source" >/dev/null 2>&1 || {
+    echo "the snapshot is damaged: it holds no filesystem" >&2
+    exit 1
+  }
   touch /storage/home.new
   if [[ "$(stat -f -c %T /storage)" == btrfs ]]; then
     chattr +C /storage/home.new
@@ -75,7 +90,7 @@ materialize() {
   # the holes a snapshot keeps are allocated again, so the home stays a real size rather than a promise.
   fallocate -l "$size" /storage/home.new
   chmod 600 /storage/home.new
-  mv /storage/home.new "$image"
+  settle /storage/home.new "$image"
   trap - EXIT
 }
 
@@ -95,7 +110,6 @@ case "${1:-}" in
     [[ "$size" =~ ^[1-9][0-9]*$ && "$reserve" =~ ^[0-9]+$ ]] || exit 2
     if [[ ! -e "$image" ]]; then
       trap 'rm -f /storage/home.new' EXIT
-      rm -f /storage/home.new
       read -r available block_size < <(stat -f -c '%a %S' /storage)
       (( available * block_size >= (size + reserve) * 1024 * 1024 )) || {
         echo "not enough host space for a ${size} MB home and the ${reserve} MB reserve" >&2
@@ -111,7 +125,7 @@ case "${1:-}" in
       mkfs.ext4 -q -F -m 0 -E nodiscard,lazy_itable_init=0,lazy_journal_init=0,root_owner=1000:1000 /storage/home.new
       debugfs -w -R 'rmdir lost+found' /storage/home.new >&2
       chmod 600 /storage/home.new
-      mv /storage/home.new "$image"
+      settle /storage/home.new "$image"
       trap - EXIT
     fi
     [[ -f "$image" && ! -L "$image" ]] || exit 1
@@ -170,10 +184,9 @@ case "${1:-}" in
     room $(( (blocks - free) * fs_block_size )) "$reserve"
     mkdir -p /storage/snapshots
     trap 'rm -f "/storage/snapshots/$id.new"' EXIT
-    rm -f "/storage/snapshots/$id.new"
     e2image -ra "$image" "/storage/snapshots/$id.new" >&2
     chmod 600 "/storage/snapshots/$id.new"
-    mv "/storage/snapshots/$id.new" "/storage/snapshots/$id.ext4"
+    settle "/storage/snapshots/$id.new" "/storage/snapshots/$id.ext4"
     trap - EXIT
     # what the copy takes on the host: its allocated blocks, not its apparent size.
     read -r allocated unit < <(stat -c '%b %B' "/storage/snapshots/$id.ext4")
@@ -203,7 +216,7 @@ case "${1:-}" in
 
   drop)
     id="$(snapshot_id "${2:-}")"
-    rm -f "/storage/snapshots/$id.ext4" "/storage/snapshots/$id.new"
+    rm -f "/storage/snapshots/$id.ext4"
     ;;
 
   release)

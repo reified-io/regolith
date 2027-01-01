@@ -38,6 +38,8 @@ sealed interface ExecCommand {
         // the limit above is in characters, the kernel's in bytes: text of wide characters can pass one and
         // fail the other, and then the command dies in the container with a message nobody asked for.
         private fun requireArgument(text: String, what: String) {
+            // a process argument ends at a NUL, so the command line could not even be made.
+            requireValid('\u0000' !in text) { "$what must not contain NUL" }
             requireValid(text.toByteArray(Charsets.UTF_8).size <= MAX_ARGUMENT_BYTES) {
                 "$what is longer than $MAX_ARGUMENT_BYTES bytes in UTF-8, the most one argument may carry"
             }

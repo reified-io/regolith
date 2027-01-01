@@ -4,6 +4,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.createRouteScopedPlugin
+import io.ktor.server.application.isHandled
 import io.ktor.server.request.contentLength
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.request.receiveStream
@@ -22,7 +23,7 @@ import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import io.reified.regolith.protocol.CreateSandboxRequest
 import io.reified.regolith.protocol.CreateSnapshotRequest
 import io.reified.regolith.protocol.DirectoryListing
@@ -61,7 +62,7 @@ internal fun Route.sandboxRoutes(services: Services) = route("/sandboxes") {
 
             return@get call.respond(SandboxPage(listOfNotNull(found?.let(::info))))
         }
-        val labels = query.getAll("label").orEmpty().associate { raw ->
+        val labels = query.getAll("label").orEmpty().map { raw ->
             val key = raw.substringBefore('=')
             requireValid('=' in raw && key.isNotEmpty()) { "A label filter is written as key=value" }
             key to raw.substringAfter('=')
@@ -163,8 +164,10 @@ internal fun Route.execRoutes(services: Services) = route("/sandboxes/{id}/execs
             call.respond(exec.toInfo(execs.stdinOpen(exec.id)))
         }
         post("/stdin") {
-            val bytes = call.receiveChannel().readRemaining(MAX_STDIN_BYTES + 1L).readByteArray()
+            val bytes = call.receiveChannel().readBuffer(MAX_STDIN_BYTES + 1L).readByteArray()
             if (bytes.size > MAX_STDIN_BYTES) throw RegolithError.TooLarge("One stdin write is limited to $MAX_STDIN_BYTES bytes")
+            // a connection that broke ends its body early, and half an answer is not what the command was sent.
+            call.request.contentLength()?.let { declared -> requireValid(bytes.size >= declared) { "The body ended after ${bytes.size} of $declared bytes" } }
             val close = call.request.queryParameters["close"] == "true"
             execs.writeStdin(call.sandboxId(), call.execId(), bytes, close)
             call.respond(HttpStatusCode.NoContent)
@@ -287,7 +290,8 @@ private class BeforeStreamConfig {
 
 private val BeforeStream = createRouteScopedPlugin("BeforeStream", ::BeforeStreamConfig) {
     val check = pluginConfig.check
-    onCall { call -> check(call) }
+    // one already answered was refused for its token, and nothing is looked up for it.
+    onCall { call -> if (!call.isHandled) check(call) }
 }
 
 private object EventStreamRequested : RouteSelector() {

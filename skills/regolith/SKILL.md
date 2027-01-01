@@ -53,18 +53,20 @@ it when you need a detail this file leaves out.
 ## Run a command
 
 ```bash
-BOX=$(curl -s -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Type: application/json' \
+set -euo pipefail   # a refused request stops here instead of being read as an answer
+
+BOX=$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Type: application/json' \
   -d '{"alias":"user-23"}' "$REGOLITH_URL/v1/sandboxes" | jq -r .id)
 
 # waitSeconds holds the answer until the command ends: a short one comes back complete, with its outcome
-PAGE=$(curl -s -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Type: application/json' \
+PAGE=$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer $REGOLITH_TOKEN" -H 'Content-Type: application/json' \
   -d '{"shell":"python3 -c \"import platform; print(platform.system())\"","timeoutSeconds":120}' \
   "$REGOLITH_URL/v1/sandboxes/$BOX/execs?waitSeconds=30")
 EXEC=$(jq -r .exec.id <<<"$PAGE")
 
 # not complete yet: read on from nextOffset until it is; the last page carries the finished exec
 until [ "$(jq -r .complete <<<"$PAGE")" = true ]; do
-  PAGE=$(curl -s -H "Authorization: Bearer $REGOLITH_TOKEN" \
+  PAGE=$(curl -sS --fail-with-body -H "Authorization: Bearer $REGOLITH_TOKEN" \
     "$REGOLITH_URL/v1/sandboxes/$BOX/execs/$EXEC/output?offset=$(jq -r .nextOffset <<<"$PAGE")&waitSeconds=20")
 done
 jq .exec.outcome <<<"$PAGE"
@@ -168,7 +170,8 @@ Errors are RFC 9457 problem documents. Branch on `code`, show `detail` to people
 - `capacity_exhausted`, `unavailable` — retry after the `Retry-After` header.
 - `busy` — too many commands already run in this sandbox; wait for one.
 - `conflict` — the request contradicts the sandbox's state (too many snapshots, stdin already
-  closed, a snapshot being copied); `detail` says what to change.
+  closed, a snapshot being copied, a tracked image the server no longer offers); `detail` says what
+  to change.
 - `payload_too_large` — a file, body or site beyond the limits; `detail` names it.
 - `insufficient_storage` — the home is full: delete what is no longer needed, then write again.
 - `invalid_request` — fix what `detail` says; do not retry unchanged.

@@ -1,7 +1,10 @@
 package io.reified.regolith.server.publish
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.request
@@ -10,8 +13,11 @@ import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpMethod
+import io.ktor.http.content.OutgoingContent
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.jvm.javaio.toByteReadChannel
 import io.reified.regolith.protocol.ErrorBody
 import io.reified.regolith.protocol.ErrorCodes
 import io.reified.regolith.protocol.RegolithJson
@@ -31,13 +37,16 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
 import java.io.IOException
+import java.nio.channels.UnresolvedAddressException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import kotlin.io.path.isRegularFile
-import kotlin.io.path.readBytes
 import kotlin.io.path.relativeTo
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The pages role, reached over HTTP. It is the one place that knows that API.
@@ -49,8 +58,19 @@ import kotlin.io.path.relativeTo
 class PagesPublisher(
     baseUrl: String,
     private val token: String,
-    private val http: HttpClient = HttpClient(CIO) { followRedirects = false; expectSuccess = false },
+    private val client: HttpClient = HttpClient(CIO),
 ) : SitePublisher, AutoCloseable {
+
+    private val http = client.config {
+        followRedirects = false
+        expectSuccess = false
+        // the engine's own default is a few seconds for a whole request, a large file's upload included.
+        install(HttpTimeout) {
+            connectTimeoutMillis = CONNECT_TIMEOUT.inWholeMilliseconds
+            requestTimeoutMillis = CALL_TIMEOUT.inWholeMilliseconds
+            socketTimeoutMillis = CALL_TIMEOUT.inWholeMilliseconds
+        }
+    }
 
     private val base = baseUrl.trimEnd('/')
 
@@ -81,8 +101,10 @@ class PagesPublisher(
         val wanted = started.missing.toSet()
 
         for (file in files.distinctBy { it.hash }.filter { it.hash in wanted }) {
-            val bytes = withContext(Dispatchers.IO) { snapshot.resolve(file.path).readBytes() }
-            send(HttpMethod.Put, "/v1/blobs/${file.hash}") { setBody(bytes) }
+            send(HttpMethod.Put, "/v1/blobs/${file.hash}") {
+                timeout { requestTimeoutMillis = uploadTimeout(file.size).inWholeMilliseconds }
+                setBody(FileBody(snapshot.resolve(file.path), file.size))
+            }
         }
 
         return call(HttpMethod.Post, "/v1/sites/$site/releases/${started.release}/activate", SiteInfo.serializer()).toDomain()
@@ -101,7 +123,10 @@ class PagesPublisher(
         send(HttpMethod.Delete, "/v1/sites/$site")
     }
 
-    override fun close() = http.close()
+    override fun close() {
+        http.close()
+        client.close()
+    }
 
     private suspend fun <T> call(method: HttpMethod, path: String, serializer: KSerializer<T>, block: HttpRequestBuilder.() -> Unit = {}): T =
         RegolithJson.lenient.decodeFromString(serializer, send(method, path, block).bodyAsText())
@@ -121,10 +146,27 @@ class PagesPublisher(
     } catch (e: CancellationException) {
         throw e
     } catch (e: IOException) {
-        throw RegolithError.Unavailable("The pages role does not answer: ${e.message}")
+        unreachable(path, e, "The pages role does not answer")
+    } catch (e: UnresolvedAddressException) {
+        unreachable(path, e, "The pages role does not answer: its host name does not resolve")
     } catch (e: GeneralSecurityException) {
         // the client reports an untrusted or mismatched certificate as a security exception, not an io one.
-        throw RegolithError.Unavailable("The pages role's certificate is not trusted: ${e.message}")
+        unreachable(path, e, "The pages role's certificate is not trusted")
+    }
+
+    // the client's own words name the address, which is the operator's to know and goes to the log.
+    private fun unreachable(path: String, cause: Exception, detail: String): Nothing {
+        log.warn { "The pages role could not be reached: path=[$path] ${cause.message ?: cause::class.simpleName}" }
+        throw RegolithError.Unavailable(detail)
+    }
+
+    private fun uploadTimeout(bytes: Long): Duration = CALL_TIMEOUT + (bytes / SLOWEST_BYTES_PER_SECOND).seconds
+
+    /** A file sent from the disk as it is read, never held whole. */
+    private class FileBody(private val file: Path, override val contentLength: Long) : OutgoingContent.ReadChannelContent() {
+        override val contentType = ContentType.Application.OctetStream
+
+        override fun readFrom(): ByteReadChannel = Files.newInputStream(file).toByteReadChannel()
     }
 
     /** Its problems are this project's problems, so a caller sees the reason rather than a status code. */
@@ -164,6 +206,14 @@ class PagesPublisher(
     }
 
     private companion object {
+        val log = KotlinLogging.logger {}
         const val CHUNK = 64 * 1024
+        val CONNECT_TIMEOUT = 10.seconds
+
+        // an activation sweeps the whole store behind it.
+        val CALL_TIMEOUT = 2.minutes
+
+        // a link slower than this is as good as none: the largest file the role takes by default is 25 MB.
+        const val SLOWEST_BYTES_PER_SECOND = 64 * 1024L
     }
 }

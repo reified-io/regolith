@@ -21,12 +21,16 @@ import io.reified.regolith.server.domain.requireValid
 import io.reified.regolith.server.ports.HomeStore
 import io.reified.regolith.server.ports.SitePublisher
 import io.reified.regolith.server.ports.StateStore
+import io.reified.regolith.server.ports.UnfinishedCopy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Clock
@@ -87,7 +91,7 @@ class Sandboxes(
     private val clock: Clock,
 ) {
 
-    private class Entry(record: Sandbox) {
+    private class Entry(record: Sandbox, val keptUntil: Instant = Instant.DISTANT_PAST) {
         val lock = Mutex()
 
         @Volatile
@@ -124,8 +128,20 @@ class Sandboxes(
     private val aliases = ConcurrentHashMap<Alias, SandboxId>()
     private val aliasLocks = KeyedLocks<Alias>()
 
+    /**
+     * Takes the recorded sandboxes in. A use is not always on disk — one less than a minute after the last is
+     * in memory only, and so is the end of a command that ran for hours — so each sandbox keeps its home for
+     * an idle window more, rather than lose to a restart what it was using a moment before.
+     */
     suspend fun load() {
-        for (sandbox in store.sandboxes()) remember(Entry(sandbox))
+        val now = clock.now()
+
+        for (sandbox in store.sandboxes().sortedBy { it.createdAt }) {
+            // an alias is filed again while the sandbox that held it is being deleted, so a server that died in
+            // between finds it on both, and it belongs to the newer one.
+            sandbox.alias?.let { aliases[it] }?.let { older -> loseAlias(entries.getValue(older)) }
+            remember(Entry(sandbox, keptUntil = now + sandbox.lifecycle.idleStop))
+        }
         log.info { "Sandboxes loaded: count=[${entries.size}]" }
         // the records keep naming their sites, so a pages role configured later can still take them
         // down; until then nothing ends them, and an operator should know that rather than find out.
@@ -133,6 +149,11 @@ class Sandboxes(
             val held = entries.values.count { it.record.site != null }
             if (held > 0) log.warn { "Sites are recorded but no pages role is configured, so none is taken down at its term: count=[$held]" }
         }
+    }
+
+    private suspend fun loseAlias(entry: Entry) {
+        log.warn { "Two records hold one alias, which the newer sandbox keeps: alias=[${entry.record.alias}] older=[${entry.record.id}]" }
+        save(entry, entry.record.copy(alias = null))
     }
 
     fun find(id: SandboxId): Sandbox? = entries[id]?.record
@@ -145,7 +166,7 @@ class Sandboxes(
     fun all(): List<Sandbox> = entries.values.map { it.record }.sortedBy { it.id.value }
 
     /** Sandboxes carrying every label in [labels], ordered by id, starting after [cursor]. */
-    fun list(labels: Map<String, String>, limit: Int, cursor: String?): Pair<List<Sandbox>, String?> {
+    fun list(labels: List<Pair<String, String>>, limit: Int, cursor: String?): Pair<List<Sandbox>, String?> {
         requireValid(limit in 1..MAX_PAGE) { "limit is between 1 and $MAX_PAGE" }
         val matching = all()
             .filter { sandbox -> labels.all { (key, value) -> sandbox.labels[key] == value } }
@@ -182,20 +203,23 @@ class Sandboxes(
         }
         Metadata.requireEnv(request.env)
         Metadata.requireLabels(request.labels, limits.maxLabels)
+        val lifecycle = lifecycle(defaults.lifecycle, request.lifecycle)
+        val id = SandboxId.random()
+        request.from?.let { from -> cloneHome(from, id) }
+        // counted from after the copy: it can take longer than an ephemeral sandbox is kept unused.
         val now = clock.now()
         val sandbox = Sandbox(
-            id = SandboxId.random(),
+            id = id,
             alias = alias,
             imagePolicy = imagePolicy,
             resources = resources,
             network = request.network ?: defaults.network,
-            lifecycle = lifecycle(defaults.lifecycle, request.lifecycle),
+            lifecycle = lifecycle,
             env = request.env,
             labels = request.labels,
             createdAt = now,
             lastUsedAt = now,
         )
-        request.from?.let { from -> cloneHome(from, sandbox.id) }
         try {
             store.save(sandbox)
         } catch (e: Exception) {
@@ -203,13 +227,15 @@ class Sandboxes(
             // was written before the failure goes with it.
             if (request.from != null) {
                 withContext(NonCancellable) {
-                    runCatching { store.delete(sandbox.id) }
-                    runCatching { homes.destroy(sandbox.id) }
+                    runCatching { store.delete(id) }
+                    unmakeHome(id)
                 }
             }
             throw e
         }
         remember(Entry(sandbox))
+        // a note that stays is harmless: the next start finds the record beside it.
+        if (request.from != null) settle(UnfinishedCopy(id))
         log.info { "Sandbox created: sandbox=[${sandbox.id}] alias=[$alias] from=[${request.from?.let { "${it.sandbox}/${it.snapshot}" }}]" }
 
         return sandbox
@@ -226,12 +252,33 @@ class Sandboxes(
         }
 
         try {
+            store.making(UnfinishedCopy(target))
             homes.clone(from.sandbox, from.snapshot, target, snapshot.homeMb)
         } catch (e: Exception) {
-            withContext(NonCancellable) { runCatching { homes.destroy(target) } }
+            withContext(NonCancellable) { unmakeHome(target) }
             throw e
         } finally {
             entry.copying.remove(from.snapshot)
+        }
+    }
+
+    /** Takes back a home no record claims. One that will not go yet stays noted, and the next start removes it. */
+    private suspend fun unmakeHome(id: SandboxId) {
+        try {
+            homes.destroy(id)
+            store.settled(UnfinishedCopy(id))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error(e) { "Unfinished home left behind until the next start: sandbox=[$id]" }
+        }
+    }
+
+    private suspend fun settle(copy: UnfinishedCopy) {
+        try {
+            store.settled(copy)
+        } catch (e: IOException) {
+            log.warn(e) { "Note of a finished copy not removed: sandbox=[${copy.sandbox}] snapshot=[${copy.snapshot}]" }
         }
     }
 
@@ -291,15 +338,17 @@ class Sandboxes(
             labels = patch.labels ?: current.labels,
             resources = resources,
         )
-        save(entry, updated)
-        if (resources != current.resources) {
-            log.info { "Sandbox resources changed from its next session: sandbox=[$id] from=[${current.resources}] to=[$resources]" }
+        // the record is the change: a cancel from here on must leave neither the alias nor the session behind it.
+        withContext(NonCancellable) {
+            save(entry, updated)
+            if (resources != current.resources) {
+                log.info { "Sandbox resources changed from its next session: sandbox=[$id] from=[${current.resources}] to=[$resources]" }
+            }
+            current.alias?.takeIf { it != updated.alias }?.let { aliases.remove(it, id) }
+            updated.alias?.let { aliases[it] = id }
+            if (updated.network != current.network) applyNetwork(entry)
         }
-        current.alias?.takeIf { it != updated.alias }?.let { aliases.remove(it, id) }
-        updated.alias?.let { aliases[it] = id }
-        // the record already says the new policy: a cancel past this point must not leave the session on the old one.
-        if (updated.network != current.network) withContext(NonCancellable) { applyNetwork(updated) }
-        updated
+        entry.record
     }
 
     /**
@@ -307,15 +356,38 @@ class Sandboxes(
      * that cannot be given it is stopped rather than left running on the old one: the next session starts
      * on the new policy or does not start at all.
      */
-    private suspend fun applyNetwork(sandbox: Sandbox) {
+    private suspend fun applyNetwork(entry: Entry) {
         try {
-            sessions.applyNetwork(sandbox)
+            sessions.applyNetwork(entry.record)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.error(e) { "Network policy could not be changed; stopping the session: sandbox=[${sandbox.id}]" }
-            sessions.stop(sandbox.id, StopReason.POLICY_FAILED)
+            log.error(e) { "Network policy could not be changed; stopping the session: sandbox=[${entry.record.id}]" }
+            end(entry, StopReason.POLICY_FAILED)
         }
+    }
+
+    /**
+     * Ends the sandbox's session, if it has one, and counts the sandbox as used until then: retention runs from
+     * the end of the last work in it, and a command that ran for an hour was a use for all of that hour.
+     */
+    private suspend fun end(entry: Entry, reason: StopReason): Sessions.Session? {
+        val ended = sessions.stop(entry.record.id, reason) ?: return null
+        val used = if (ended.busy) clock.now() else ended.lastActiveAt
+        if (used <= entry.record.lastUsedAt) return ended
+
+        val record = entry.record.copy(lastUsedAt = used)
+        try {
+            save(entry, record)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // the session is over whether or not the disk takes the record.
+            entry.record = record
+            log.warn(e) { "Last use not recorded: sandbox=[${record.id}]" }
+        }
+
+        return ended
     }
 
     /**
@@ -338,8 +410,14 @@ class Sandboxes(
     }
 
     suspend fun stop(id: SandboxId) {
-        locked(id) { sessions.stop(id, StopReason.STOPPED) }
+        locked(id) { end(it, StopReason.STOPPED) }
     }
+
+    /** Whether something holds the sandbox now, perhaps for as long as a copy of its home takes. */
+    fun held(id: SandboxId): Boolean = entries[id]?.lock?.isLocked == true
+
+    /** Whether [session] is still the sandbox's, and not ending. */
+    fun holds(id: SandboxId, session: Sessions.Session): Boolean = sessions.get(id) === session && session.endReason == null
 
     /**
      * Stops the sandbox's session only while it is still [expected] and [condition] holds, both checked
@@ -352,7 +430,7 @@ class Sandboxes(
 
         return entry.lock.withLock {
             if (sessions.get(id) !== expected || !condition(expected)) return@withLock false
-            sessions.stop(id, reason)
+            end(entry, reason)
             true
         }
     }
@@ -361,15 +439,20 @@ class Sandboxes(
     suspend fun stopIfIdle(id: SandboxId, expected: Sessions.Session, reason: StopReason): Boolean =
         stopSession(id, expected, reason) { !it.busy }
 
-    /** Stops every session, for the server's shutdown; one that would not stop does not keep the rest running. */
-    suspend fun stopAll(reason: StopReason) {
+    /**
+     * Stops every session side by side, for the server's shutdown, which has only so long; one that would not
+     * stop does not keep the rest running.
+     */
+    suspend fun stopAll(reason: StopReason) = coroutineScope {
         for ((id, session) in sessions.snapshot()) {
-            try {
-                stopSession(id, session, reason)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log.error(e) { "Session would not stop: sandbox=[$id]" }
+            launch {
+                try {
+                    stopSession(id, session, reason)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log.error(e) { "Session would not stop: sandbox=[$id]" }
+                }
             }
         }
     }
@@ -381,13 +464,16 @@ class Sandboxes(
     /**
      * Applies retention to one sandbox, deciding again under its lock: a use that came in since the sweep
      * looked keeps it. A sandbox whose site is up loses only its home, and keeps the record that knows the
-     * site's label until the site's own term ends.
+     * site's label until the site's own term ends. One whose lock is held is in use, perhaps for as long as a
+     * copy takes: the sweep has other sandboxes to see to, and comes again.
      */
     suspend fun applyRetention(id: SandboxId) {
+        val entry = entries[id] ?: return
+        if (held(id)) return
         val now = clock.now()
-        fun due(sandbox: Sandbox) = sessions.get(id) == null && now >= sandbox.deleteAfter
+        fun due(sandbox: Sandbox) = sessions.get(id) == null && now >= maxOf(sandbox.deleteAfter, entry.keptUntil)
 
-        if (find(id)?.site == null) retire(id) { due(it) && it.site == null } else releaseHome(id, now) { due(it) }
+        if (entry.record.site == null) retire(id) { due(it) && it.site == null } else releaseHome(id, now) { due(it) }
     }
 
     /**
@@ -495,7 +581,7 @@ class Sandboxes(
             homes.destroy(id)
             // the snapshots lived beside the home and went with it.
             save(entry, sandbox.copy(homeReleasedAt = now, snapshots = emptyList()))
-            log.info { "Home past retention released, site kept: sandbox=[$id] site=[${sandbox.site?.label}]" }
+            log.info { "Home past retention released, site kept: sandbox=[$id] site=[${sandbox.site.label}]" }
         }
     }
 
@@ -506,30 +592,61 @@ class Sandboxes(
      * started with, and its snapshot is of that.
      */
     suspend fun snapshot(id: SandboxId, note: SnapshotNote?): Snapshot = locked(id) { entry ->
-        val sandbox = entry.record
         val max = config.limits.maxSnapshots
-        if (sandbox.snapshots.size >= max) throw RegolithError.Conflict("A sandbox keeps at most $max snapshots; delete one first")
+        if (entry.record.snapshots.size >= max) throw RegolithError.Conflict("A sandbox keeps at most $max snapshots; delete one first")
+        markUsed(entry)
+        end(entry, StopReason.STOPPED)
+        val sandbox = entry.record
         val snapshotId = SnapshotId.random()
-        sessions.stop(id, StopReason.STOPPED)
         val homeMb = homes.sizeMb(id) ?: homes.open(id, sandbox.resources.homeMb).let {
             homes.close(id)
             sandbox.resources.homeMb
         }
-        val bytes = homes.snapshot(id, snapshotId)
-        val now = clock.now()
-        val snapshot = Snapshot(snapshotId, now, bytes, homeMb, note)
-        save(entry, sandbox.copy(snapshots = sandbox.snapshots + snapshot, lastUsedAt = now, homeReleasedAt = null))
-        log.info { "Snapshot taken: sandbox=[$id] snapshot=[$snapshotId] bytes=[$bytes] homeMb=[$homeMb]" }
+        val copy = UnfinishedCopy(id, snapshotId)
+        val snapshot = try {
+            store.making(copy)
+            val bytes = homes.snapshot(id, snapshotId)
+            val now = clock.now()
+            Snapshot(snapshotId, now, bytes, homeMb, note).also {
+                save(entry, sandbox.copy(snapshots = sandbox.snapshots + it, lastUsedAt = now, homeReleasedAt = null))
+            }
+        } catch (e: Exception) {
+            withContext(NonCancellable) { unmakeSnapshot(copy) }
+            throw e
+        }
+        settle(copy)
+        log.info { "Snapshot taken: sandbox=[$id] snapshot=[$snapshotId] bytes=[${snapshot.bytes}] homeMb=[$homeMb]" }
         snapshot
     }
 
     /**
+     * Takes back a copy no record names, which would hold its room for as long as the sandbox lives. A helper that
+     * is still writing it keeps it from going: it stays noted then, and the next start removes it.
+     */
+    private suspend fun unmakeSnapshot(copy: UnfinishedCopy) {
+        try {
+            homes.deleteSnapshot(copy.sandbox, checkNotNull(copy.snapshot))
+            store.settled(copy)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log.error(e) { "Unrecorded snapshot left behind until the next start: sandbox=[${copy.sandbox}] snapshot=[${copy.snapshot}]" }
+        }
+    }
+
+    /**
      * Replaces the sandbox's home with a copy of one of its snapshots, stopping its session first. The home
-     * takes the size it had then, and grows back to the sandbox's own at the next session.
+     * takes the size it had then, and grows back to the sandbox's own at the next session. A snapshot of a
+     * larger home than the sandbox has now makes the sandbox's own size that one, since a home never shrinks:
+     * recorded ahead of the copy, so no failure in between leaves a home its sandbox cannot open.
      */
     suspend fun restore(id: SandboxId, snapshot: SnapshotId): Sandbox = locked(id) { entry ->
         val restored = snapshotOf(entry.record, snapshot)
-        sessions.stop(id, StopReason.STOPPED)
+        markUsed(entry)
+        end(entry, StopReason.STOPPED)
+        if (restored.homeMb > entry.record.resources.homeMb) {
+            save(entry, entry.record.copy(resources = entry.record.resources.copy(homeMb = restored.homeMb)))
+        }
         homes.restore(id, snapshot, restored.homeMb)
         log.info { "Home restored from a snapshot: sandbox=[$id] snapshot=[$snapshot]" }
         save(entry, entry.record.copy(lastUsedAt = clock.now()))
@@ -590,7 +707,7 @@ class Sandboxes(
 
             try {
                 if (sessions.get(id) === session && !session.busy) {
-                    sessions.stop(id, StopReason.CAPACITY)
+                    end(entry, StopReason.CAPACITY)
                     log.info { "Session reclaimed for capacity: sandbox=[$id] for=[$except]" }
                     return true
                 }
@@ -619,12 +736,12 @@ class Sandboxes(
         if (now - entry.persistedUse >= USE_PERSIST_INTERVAL || current.homeReleasedAt != null) save(entry, used) else entry.record = used
     }
 
-    private suspend fun save(entry: Entry, sandbox: Sandbox): Sandbox {
+    // not to be canceled between the disk and the memory, which would then hold two different records.
+    private suspend fun save(entry: Entry, sandbox: Sandbox): Sandbox = withContext(NonCancellable) {
         store.save(sandbox)
         entry.record = sandbox
         entry.persistedUse = sandbox.lastUsedAt
-
-        return sandbox
+        sandbox
     }
 
     private fun remember(entry: Entry) {
@@ -635,37 +752,23 @@ class Sandboxes(
     private fun notFound(id: SandboxId): Nothing = throw RegolithError.NotFound("Sandbox `$id` does not exist")
 
     private fun resources(base: Resources, request: ResourcesRequest): Resources {
-        val limits = config.limits
         val result = Resources(
             cpus = request.cpus ?: base.cpus,
             memoryMb = request.memoryMb ?: base.memoryMb,
             homeMb = request.homeMb ?: base.homeMb,
         )
-        requireValid(result.cpus > 0 && result.cpus <= limits.maxCpus) { "cpus is above 0 and at most ${limits.maxCpus}" }
-        requireValid(result.memoryMb in MIN_MEMORY_MB..limits.maxMemoryMb) { "memoryMb is between $MIN_MEMORY_MB and ${limits.maxMemoryMb}" }
-        requireValid(result.homeMb in MIN_HOME_MB..limits.maxHomeMb) { "homeMb is between $MIN_HOME_MB and ${limits.maxHomeMb}" }
 
-        return result
+        return result.also(config.limits::requireAllowed)
     }
 
     private fun lifecycle(base: Lifecycle, request: LifecycleRequest): Lifecycle {
-        val limits = config.limits
         val result = Lifecycle(
             idleStop = request.idleStop ?: base.idleStop,
             maxSession = request.maxSession ?: base.maxSession,
             retain = request.retain ?: base.retain,
         )
-        requireValid(result.maxSession in MIN_SESSION..limits.maxSession) {
-            "maxSessionSeconds is between ${MIN_SESSION.inWholeSeconds} and ${limits.maxSession.inWholeSeconds}"
-        }
-        requireValid(result.idleStop in MIN_IDLE..result.maxSession) {
-            "idleStopSeconds is between ${MIN_IDLE.inWholeSeconds} and maxSessionSeconds"
-        }
-        requireValid(result.retain >= Duration.ZERO && result.retain <= limits.maxRetain) {
-            "retainDays is between 0 and ${limits.maxRetain.inWholeDays}"
-        }
 
-        return result
+        return result.also(config.limits::requireAllowed)
     }
 
     companion object {
@@ -673,10 +776,7 @@ class Sandboxes(
         private const val MAX_PAGE = 500
         private const val LABEL_TRIES = 10
         const val ADOPTED_LABEL = "regolith.adopted"
-        private const val MIN_MEMORY_MB = 128
-        private const val MIN_HOME_MB = 256
-        private val MIN_SESSION = 60.seconds
-        private val MIN_IDLE = 30.seconds
+
         private val USE_PERSIST_INTERVAL = 1.minutes
 
         // how long a delete gives the commands of the session it ended to record how they ended.

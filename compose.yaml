@@ -8,7 +8,15 @@ services:
     image: ${REGOLITH_REGISTRY:-ghcr.io/reified-io}/regolith:${REGOLITH_VERSION:?set REGOLITH_VERSION in .env}
     restart: unless-stopped
     init: true
+    # stopping ends every session and writes down how its commands ended, which docker's own ten seconds may
+    # not be enough for.
+    stop_grace_period: 2m
     env_file: .env
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
     ports:
       # published ports bypass host firewalls such as ufw, so the default reaches only this machine.
       - "${REGOLITH_PUBLISH:-127.0.0.1:8080}:8080"

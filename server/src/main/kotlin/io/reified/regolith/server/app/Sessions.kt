@@ -58,6 +58,8 @@ class Sessions(
         val startedAt: Instant,
         val expiresAt: Instant,
         val image: String,
+        /** The sandbox's environment as it was when the session started, which every command in it gets. */
+        val env: Map<String, String>,
     ) {
 
         @Volatile
@@ -155,13 +157,23 @@ class Sessions(
                 runtime.detachNetwork(sandbox.id)
                 session.handle = session.handle.copy(address = null)
             }
-            attached == null -> {
-                val address = runtime.attachNetwork(sandbox.id)
-                session.handle = session.handle.copy(address = address)
-                network.apply(sandbox.id, address, policy)
-            }
-            else -> network.apply(sandbox.id, attached, policy)
+            attached == null -> attach(session, sandbox.id, policy)
+            else -> network.change(sandbox.id, policy)
         }
+    }
+
+    /**
+     * Gives a running session an address and its policy. The address may be one a session that has just died
+     * gave back, with that session's rules in force until the sweep finds out, and here processes of the
+     * caller's already run: they are held still until the rules for the address are this session's own. When
+     * that fails they stay so, and the caller ends the session without their running again.
+     */
+    private suspend fun attach(session: Session, sandbox: SandboxId, policy: NetworkPolicy.Attached) {
+        runtime.freeze(sandbox)
+        val address = runtime.attachNetwork(sandbox)
+        session.handle = SessionHandle(address)
+        network.apply(sandbox, address, policy)
+        runtime.thaw(sandbox)
     }
 
     /**
@@ -242,17 +254,20 @@ class Sessions(
     }
 
     private suspend fun launch(sandbox: Sandbox, image: String): Session {
+        // a container can outlive a start that failed or timed out, and holds the home it was made with: it
+        // goes before that home is opened again, and a start that cannot remove it does not go on.
+        runtime.stopSession(sandbox.id)
         val home = homes.open(sandbox.id, sandbox.resources.homeMb)
         val handle = try {
             runtime.startSession(sandbox, home, image)
         } catch (e: Exception) {
-            withContext(NonCancellable) { homes.close(sandbox.id) }
+            discard(sandbox, SessionHandle(address = null), image, StopReason.UNRESPONSIVE)
             throw e
         }
 
         confine(sandbox, handle, image)
         val now = clock.now()
-        val session = Session(handle, now, now + sandbox.lifecycle.maxSession, image)
+        val session = Session(handle, now, now + sandbox.lifecycle.maxSession, image, sandbox.env)
         live[sandbox.id] = session
         log.info { "Session started: sandbox=[${sandbox.id}] image=[$image]" }
 
@@ -267,10 +282,10 @@ class Sessions(
                 network.apply(sandbox.id, address, policy)
             }
         } catch (e: CancellationException) {
-            discard(sandbox.id, handle, image)
+            discard(sandbox, handle, image, StopReason.POLICY_FAILED)
             throw e
         } catch (e: Exception) {
-            discard(sandbox.id, handle, image)
+            discard(sandbox, handle, image, StopReason.POLICY_FAILED)
             log.error(e) { "Network policy could not be applied: sandbox=[${sandbox.id}]" }
             throw RegolithError.Unavailable("The sandbox network policy could not be applied")
         }
@@ -294,24 +309,26 @@ class Sessions(
      * the pool as ending, holding its slot, and nothing runs in it: the sweep removes it later, as it does a
      * session whose stop failed, rather than leave a container no one knows of.
      */
-    private suspend fun discard(sandbox: SandboxId, handle: SessionHandle, image: String) = withContext(NonCancellable) {
+    private suspend fun discard(sandbox: Sandbox, handle: SessionHandle, image: String, reason: StopReason) = withContext(NonCancellable) {
+        val id = sandbox.id
+
         try {
-            runtime.stopSession(sandbox)
+            runtime.stopSession(id)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.error(e) { "Container of a session never published would not go; kept as ending: sandbox=[$sandbox]" }
+            log.error(e) { "Container of a session never published would not go; kept as ending: sandbox=[$id]" }
             val now = clock.now()
-            live[sandbox] = Session(handle, now, now, image).also { it.endReason = StopReason.POLICY_FAILED }
-            ends[sandbox] = SessionEnd(StopReason.POLICY_FAILED, now)
+            live[id] = Session(handle, now, now, image, sandbox.env).also { it.endReason = reason }
+            ends[id] = SessionEnd(reason, now)
             return@withContext
         }
         try {
-            homes.close(sandbox)
+            homes.close(id)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log.warn(e) { "Home not closed after its session: sandbox=[$sandbox]" }
+            log.warn(e) { "Home not closed after its session: sandbox=[$id]" }
         }
     }
 

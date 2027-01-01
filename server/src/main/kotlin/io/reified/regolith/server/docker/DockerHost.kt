@@ -30,8 +30,27 @@ object DockerHost {
         }
     }
 
-    suspend fun refusals(docker: DockerCli): List<String> =
-        refusals(docker.run(listOf("info", "--format", "{{json .}}")).requireOk("Reading docker info").text)
+    /**
+     * Why the daemon that printed [info] cannot hold a sandbox to its limits; empty when it can. Docker takes
+     * a limit it cannot enforce with a warning and runs the container without one, and the counters that
+     * say why a command died are where cgroup v2 keeps them.
+     */
+    fun unbounded(info: String): List<String> {
+        val host = json.decodeFromString<Info>(info)
+        val missing = listOfNotNull("memory".takeUnless { host.memoryLimit }, "process".takeUnless { host.pidsLimit }, "CPU".takeUnless { host.cpuQuota })
+
+        return buildList {
+            if (host.cgroupVersion != "2") add("Docker runs on cgroup ${host.cgroupVersion.ifEmpty { "of an unknown version" }}; sandboxes need cgroup v2")
+            if (missing.isNotEmpty()) add("Docker cannot enforce ${missing.joinToString()} limits here; delegate those cgroup controllers to it")
+        }
+    }
+
+    /** How many CPUs the daemon that printed [info] has. */
+    fun cpus(info: String): Int = json.decodeFromString<Info>(info).cpus
+
+    /** `docker info` as JSON, for the checks above. */
+    suspend fun info(docker: DockerCli): String =
+        docker.run(listOf("info", "--format", "{{json .}}")).requireOk("Reading docker info").text
 
     @Serializable
     private data class Info(
@@ -39,6 +58,11 @@ object DockerHost {
         @SerialName("OSType") val osType: String = "linux",
         @SerialName("SecurityOptions") val securityOptions: List<String> = emptyList(),
         @SerialName("FirewallBackend") val firewallBackend: FirewallBackend? = null,
+        @SerialName("CgroupVersion") val cgroupVersion: String = "",
+        @SerialName("MemoryLimit") val memoryLimit: Boolean = false,
+        @SerialName("PidsLimit") val pidsLimit: Boolean = false,
+        @SerialName("CpuCfsQuota") val cpuQuota: Boolean = false,
+        @SerialName("NCPU") val cpus: Int = 0,
     )
 
     @Serializable

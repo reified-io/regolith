@@ -32,6 +32,8 @@ dependencies {
 
 application {
     mainClass.set("io.reified.regolith.server.MainKt")
+    // what runs out of memory in the middle of something is in no state to go on; the next start is.
+    applicationDefaultJvmArgs = listOf("-XX:+ExitOnOutOfMemoryError")
 }
 
 tasks.jar {

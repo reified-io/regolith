@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
@@ -40,13 +41,20 @@ class HostFirewall(
     private var network: SandboxNetwork? = null
     private var refused: List<Cidr> = PlatformFloor.refused
     private var probing: Pair<String, NetworkPolicy.Attached>? = null
+
+    // what the last change printed, and null from the moment one begins until it is known to be in force: a
+    // change that failed may have left anything, so whatever comes next starts by making it again.
     private var fingerprint: String? = null
+
+    // the legacy backend, whose writers take turns by a lock file of the host's.
+    private var legacy = false
     private var egress: EgressProcess? = null
     private val egressName = "$namespace-egress"
     private var reviveAfter = 0L
 
     override suspend fun install(network: SandboxNetwork) = mutex.withLock {
         this.network = network
+        legacy = helper(helpers.firewall("backend")) == LEGACY
         val hostAddresses = helper(helpers.firewall("addresses")).lines().filter { it.isNotBlank() }.map(Cidr::parse)
         refused = (PlatformFloor.refused + hostAddresses + extraRefused).distinct()
         startEgress(network)
@@ -58,21 +66,21 @@ class HostFirewall(
     override suspend fun verifyAndRepair(): Boolean = mutex.withLock {
         val network = this.network ?: return@withLock false
         val current = try {
-            helper(helpers.firewall("check", prefix, network.bridge))
+            helper(helpers.firewall("check", prefix, network.bridge, lock = legacy))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log.error(e) { "Reading the firewall failed" }
             null
         }
-        val proxied = egress?.alive == true
-        if (current != null && current == fingerprint && proxied) return@withLock true
-        if (proxied) log.warn { "Firewall drifted from what was installed; reinstalling: prefix=[$prefix]" } else log.warn { "The egress proxy is gone; starting it again" }
+        if (current != null && current == fingerprint) return@withLock true
+        log.warn { "Firewall drifted from what was installed; reinstalling: prefix=[$prefix]" }
 
         try {
-            if (!proxied) startEgress(network)
-            applyLocked()
-            helper(helpers.firewall("check", prefix, network.bridge)) == fingerprint
+            // the rules alone are the floor. without the proxy they redirect to a closed port, which refuses
+            // everything, and bringing it back is the egress watch's work: no reason to end every session.
+            applyLocked(needsProxy = false)
+            helper(helpers.firewall("check", prefix, network.bridge, lock = legacy)) == fingerprint
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -99,22 +107,39 @@ class HostFirewall(
     }
 
     override suspend fun apply(sandbox: SandboxId, address: String, policy: NetworkPolicy.Attached) = mutex.withLock {
+        // docker gives an address again the moment its container is gone, which can be before the session that
+        // had it is known to be over: its policy goes now, or it would be back once this one is released.
+        policies.entries.removeIf { (holder, entry) -> holder != sandbox && entry.first == address }
+        put(sandbox, address, policy)
+    }
+
+    // the address is looked up and not taken from the caller, who may not know yet that it went to another.
+    override suspend fun change(sandbox: SandboxId, policy: NetworkPolicy.Attached) = mutex.withLock {
+        val (address) = checkNotNull(policies[sandbox]) { "Sandbox $sandbox has no address of its own any more" }
+        put(sandbox, address, policy)
+    }
+
+    private suspend fun put(sandbox: SandboxId, address: String, policy: NetworkPolicy.Attached) {
         val previous = policies.put(sandbox, address to policy)
 
         try {
-            applyLocked()
+            applyLocked(needsProxy = (policy as? NetworkPolicy.Allowlist)?.proxied == true)
         } catch (e: Exception) {
             if (previous == null) policies.remove(sandbox) else policies[sandbox] = previous
             throw e
         }
     }
 
+    // a release that failed has forgotten the policy but not taken it out of the rules, so it is not over until
+    // some change goes through.
     override suspend fun release(sandbox: SandboxId) = mutex.withLock {
-        if (policies.remove(sandbox) != null) applyLocked()
+        if (policies.remove(sandbox) != null || (network != null && fingerprint == null)) applyLocked(needsProxy = false)
     }
 
-    private suspend fun applyLocked() {
+    /** Renders and applies every policy; with [needsProxy], not before the proxy serves the ones that name domains. */
+    private suspend fun applyLocked(needsProxy: Boolean = true) {
         val network = checkNotNull(network) { "The firewall is not installed" }
+        fingerprint = null
         val addresses = policies.byAddress() + listOfNotNull(probing)
         val entries = policies.map { (id, entry) -> Triple(id.value, entry.first, entry.second) } +
             listOfNotNull(probing?.let { (address, policy) -> Triple("probe", address, policy) })
@@ -122,17 +147,26 @@ class HostFirewall(
             (policy as? NetworkPolicy.Allowlist)?.takeIf { it.proxied }?.let { address to EgressSandbox(sandbox, it.domains.map(DomainRule::value)) }
         }.toMap()
         // a proxy that went is needed again only by an address it would serve; nothing else waits for it.
-        if (egress?.alive != true && proxied.isNotEmpty()) startEgress(network)
-        egress?.takeIf { it.alive }?.push((refused + Cidr.parse(network.subnet)).distinct().map { it.value }, proxied)
+        if (needsProxy && egress?.alive != true && proxied.isNotEmpty()) startEgress(network)
         val rules = FirewallRules(prefix, network, refused, addresses).render()
-        fingerprint = helper(helpers.firewall("apply", prefix, network.bridge, EgressListener.UID.toString()), input = rules)
+
+        try {
+            egress?.takeIf { it.alive }?.push((refused + Cidr.parse(network.subnet)).distinct().map { it.value }, proxied)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // alive but deaf, it would fail every change after this one and go on by the table it had: it goes,
+            // and the rules can move without it, since what they redirect to is then a closed port.
+            endEgress()
+            if (needsProxy) throw e
+            log.warn(e) { "The egress proxy did not take a change and was ended" }
+        }
+        fingerprint = helper(helpers.firewall("apply", prefix, network.bridge, EgressListener.UID.toString(), lock = legacy), input = rules)
     }
 
     /** Starts the egress proxy on [network]'s gateway, in place of any proxy this or a previous run left. */
     private suspend fun startEgress(network: SandboxNetwork) {
-        egress?.destroy()
-        egress = null
-        docker.run(listOf("rm", "--force", egressName))
+        endEgress()
         val process = docker.start(helpers.egress(egressName, network.gateway), stdin = true)
         val started = EgressProcess(process)
 
@@ -147,6 +181,14 @@ class HostFirewall(
         log.info { "Egress proxy listening: gateway=[${network.gateway}] ports=[${EgressListener.HTTP_PORT},${EgressListener.TLS_PORT},${EgressListener.DNS_PORT}]" }
     }
 
+    /** Ends the proxy this or a previous run left; throws unless its container is gone, and its table with it. */
+    private suspend fun endEgress() {
+        egress?.destroy()
+        egress = null
+        val result = docker.run(listOf("rm", "--force", egressName))
+        if (!result.ok && "No such container" !in result.stderr) result.requireOk("Removing the egress proxy")
+    }
+
     /**
      * Asks a throwaway container what it can reach. A probe with no control proves nothing — an address
      * where nothing listens refuses a connection exactly like a blocked one — so a listener on the host's
@@ -157,15 +199,18 @@ class HostFirewall(
     private suspend fun prove(network: SandboxNetwork): List<String> {
         val listener = "$namespace-firewall-control"
         val probe = "$namespace-firewall-probe"
-        removeContainers(listener, probe)
+        val neighbor = "$namespace-firewall-neighbor"
+        removeContainers(listener, probe, neighbor)
 
         try {
             docker.run(helpers.controlListener(listener, network.gateway, CONTROL_PORT)).requireOk("Starting the control listener")
             awaitControl(listener, network.gateway)
             docker.run(helpers.probe(probe, network.name)).requireOk("Starting the network probe")
-            val address = docker.run(listOf("inspect", "--format", "{{(index .NetworkSettings.Networks \"${network.name}\").IPAddress}}", probe))
-                .requireOk("Inspecting the network probe").text.trim()
-            check(address.isNotEmpty()) { "The network probe has no address" }
+            val address = probeAddress(probe, network)
+            docker.run(helpers.probe(neighbor, network.name, listen = CONTROL_PORT)).requireOk("Starting the neighbor probe")
+            val neighborAddress = probeAddress(neighbor, network)
+            // from inside the neighbor itself, so what the other probe fails to reach is known to answer.
+            awaitControl(neighbor, neighborAddress)
 
             val lan = lanControls(listener)
             if (lan.isEmpty()) {
@@ -175,7 +220,7 @@ class HostFirewall(
             probing = address to NetworkPolicy.Public
             applyLocked()
             val controls = listOf("${network.gateway}:$CONTROL_PORT") + lan
-            val policed = probeOutput(probe, PROBE_SCRIPT, controls)
+            val policed = probeOutput(probe, PROBE_SCRIPT, controls + "$neighborAddress:$CONTROL_PORT")
             val leaks = policed.filter { it.startsWith("leak ") }
             check(leaks.isEmpty()) { "The network floor is not in effect: ${leaks.joinToString()}" }
             val egress = "egress" in policed
@@ -194,7 +239,7 @@ class HostFirewall(
             return lan
         } finally {
             withContext(NonCancellable) {
-                removeContainers(listener, probe)
+                removeContainers(listener, probe, neighbor)
                 if (probing != null) dropProbeLocked()
             }
         }
@@ -254,12 +299,20 @@ class HostFirewall(
         }
     }
 
-    private suspend fun awaitControl(listener: String, gateway: String) {
+    private suspend fun awaitControl(listener: String, address: String) {
         repeat(CONTROL_ATTEMPTS) {
-            if (docker.run(listOf("exec", listener, "nc", "-z", "-w", "1", gateway, CONTROL_PORT.toString())).ok) return
+            if (docker.run(listOf("exec", listener, "nc", "-z", "-w", "1", address, CONTROL_PORT.toString())).ok) return
             delay(100.milliseconds)
         }
-        error("Cannot prove the network floor: the control listener on $gateway:$CONTROL_PORT never answered")
+        error("Cannot prove the network floor: the control listener on $address:$CONTROL_PORT never answered")
+    }
+
+    private suspend fun probeAddress(probe: String, network: SandboxNetwork): String {
+        val address = docker.run(listOf("inspect", "--format", "{{(index .NetworkSettings.Networks \"${network.name}\").IPAddress}}", probe))
+            .requireOk("Inspecting the network probe").text.trim()
+        check(address.isNotEmpty()) { "The network probe $probe has no address" }
+
+        return address
     }
 
     /** Runs one of the fixed scripts in the probe; [targets] reach it as positional parameters, never as text. */
@@ -278,12 +331,16 @@ class HostFirewall(
 
     private companion object {
         val log = KotlinLogging.logger {}
-        const val CONTROL_PORT = 49531
+
+        // below the range hosts hand out to outgoing connections, like the proxy's own ports.
+        const val CONTROL_PORT = 29531
+        const val LEGACY = "iptables-legacy"
         const val REVIVE_BACKOFF_NANOS = 60L * 1_000_000_000
         const val CONTROL_ATTEMPTS = 50
         val LAN_PORTS = listOf(443, 80, 53)
 
-        // the control listener first, then the devices that answered the host, each as address:port.
+        // the control listener first, then the devices that answered the host and another sandbox, each as
+        // address:port.
         val PROBE_SCRIPT = """
             reach() { timeout 3 bash -c 'exec 3<>"/dev/tcp/${'$'}1/${'$'}2"' reach "${'$'}1" "${'$'}2" 2>/dev/null; }
             control="${'$'}1"; shift
@@ -291,7 +348,7 @@ class HostFirewall(
             for target in "${'$'}@"; do
               reach "${'$'}{target%:*}" "${'$'}{target#*:}" && echo "leak lan ${'$'}target"
             done
-            for target in 169.254.169.254:80 10.255.255.254:80 172.31.255.254:80 192.168.255.254:80 100.100.100.100:80; do
+            for target in 169.254.169.254:80 168.63.129.16:80 10.255.255.254:80 172.31.255.254:80 192.168.255.254:80 100.100.100.100:80; do
               reach "${'$'}{target%:*}" "${'$'}{target#*:}" && echo "leak ${'$'}target"
             done
             if reach 1.1.1.1 443; then

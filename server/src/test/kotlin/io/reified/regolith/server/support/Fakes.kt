@@ -44,6 +44,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.time.Clock
@@ -113,10 +114,21 @@ class FakeRuntime : SandboxRuntime {
         started += sandbox.id
         startedOn[sandbox.id] = image
         startedWith[sandbox.id] = sandbox.resources
-        if (sandbox.network == NetworkPolicy.None) return SessionHandle("test-${sandbox.id}", null)
+        if (sandbox.network == NetworkPolicy.None) return SessionHandle(null)
         attached += sandbox.id
 
-        return SessionHandle("test-${sandbox.id}", "172.30.0.${sessions.size + 1}")
+        return SessionHandle("172.30.0.${sessions.size + 1}")
+    }
+
+    /** Sessions held still, as while one is given a network. */
+    val frozen: MutableSet<SandboxId> = ConcurrentHashMap.newKeySet()
+
+    override suspend fun freeze(sandbox: SandboxId) {
+        frozen += sandbox
+    }
+
+    override suspend fun thaw(sandbox: SandboxId) {
+        frozen -= sandbox
     }
 
     override suspend fun attachNetwork(sandbox: SandboxId): String {
@@ -133,6 +145,7 @@ class FakeRuntime : SandboxRuntime {
     val unstoppable: MutableSet<SandboxId> = ConcurrentHashMap.newKeySet()
 
     override suspend fun stopSession(sandbox: SandboxId) {
+        if (sandbox !in sessions) return
         check(sandbox !in unstoppable) { "Stopping session $sandbox failed (exit 1): timed out" }
         sessions -= sandbox
         attached -= sandbox
@@ -157,8 +170,12 @@ class FakeRuntime : SandboxRuntime {
         }
     }
 
+    /** Every command started, as it was asked of the runtime. */
+    val ran = CopyOnWriteArrayList<ExecSpec>()
+
     override suspend fun exec(sandbox: SandboxId, spec: ExecSpec): RunningProcess {
         check(sandbox in sessions) { "No session for $sandbox" }
+        ran += spec
         val process = FakeProcess(spec.stdin) { limits.merge(sandbox, LimitEvents(1, 0)) { a, b -> LimitEvents(a.oomKills + b.oomKills, a.forksRefused) } }
         processes[spec.id] = sandbox to process
         // like the docker client: the command line starts, and fails at once with the daemon's own words.
@@ -194,8 +211,16 @@ class FakeRuntime : SandboxRuntime {
         return limits[sandbox] ?: LimitEvents(0, 0)
     }
 
+    /** Every signal sent, in order. */
+    val signals = CopyOnWriteArrayList<Pair<ExecId, Signal>>()
+
+    /** Execs whose processes shed the marker a signal finds them by. */
+    val unmarked: MutableSet<ExecId> = ConcurrentHashMap.newKeySet()
+
     override suspend fun signal(sandbox: SandboxId, exec: ExecId, signal: Signal) {
         requireReachable(sandbox)
+        signals += exec to signal
+        if (exec in unmarked) return
         processes[exec]?.second?.kill(if (signal == Signal.TERM) 143 else 137)
     }
 
@@ -261,8 +286,15 @@ class FakeRuntime : SandboxRuntime {
         return HomeUsage(HOME_BYTES, used, HOME_BYTES - used)
     }
 
+    /** Uploads that ended, well or badly. */
+    val uploads = AtomicInteger()
+
     override suspend fun write(sandbox: SandboxId, path: String, source: InputStream, maxBytes: Long): FileEntry {
-        val bytes = runInterruptible { source.readAllBytes() }
+        val bytes = try {
+            runInterruptible { source.readAllBytes() }
+        } finally {
+            uploads.incrementAndGet()
+        }
         if (bytes.size > maxBytes) throw RegolithError.TooLarge("Files are limited to $maxBytes bytes")
         if (diskFull) throw RegolithError.InsufficientStorage("The disk that holds `$path` is full; delete files to make room")
         files["$sandbox:$path"] = bytes
@@ -318,10 +350,8 @@ class FakeProcess(stdinEnabled: Boolean, private val onOom: () -> Unit = {}) : R
 
     override suspend fun awaitExit(): Int = exit.await()
 
-    override fun detach() {
-        out.end()
-        err.end()
-    }
+    // letting go ends the local client, whatever the command itself goes on to do.
+    override fun detach() = kill(143)
 
     fun kill(code: Int) {
         if (exit.complete(code)) {
@@ -466,11 +496,16 @@ class FakePublisher(private val limits: SiteLimits = SiteLimits(100, 1024 * 1024
             hasIndex = "index.html" in files,
         )
         sites[site] = info
+        if (answerLost) throw RegolithError.Unavailable("The pages role does not answer")
 
         return info
     }
 
     override suspend fun published(site: String): PublishedSite? = sites[site]
+
+    /** When set, a publish goes live and its answer is lost on the way back. */
+    @Volatile
+    var answerLost = false
 
     override suspend fun sites(): List<PublishedSite> = sites.values.sortedBy { it.site }
 
@@ -539,9 +574,14 @@ class FakeHomes(var freeBytes: Long = Long.MAX_VALUE) : HomeStore {
     /** Every home that was restored, with the snapshot it was restored from, in order. */
     val restored = CopyOnWriteArrayList<Pair<SandboxId, SnapshotId>>()
 
+    /** When set, holds every snapshot once its copy is on the disk until the test opens it. */
+    @Volatile
+    var snapshotGate: Gate? = null
+
     override suspend fun snapshot(sandbox: SandboxId, snapshot: SnapshotId): Long {
         check(sandbox !in open) { "The home of $sandbox is attached to a session" }
         snapshots[sandbox to snapshot] = checkNotNull(disks[sandbox]) { "$sandbox has no home" }
+        snapshotGate?.pass()
 
         return SNAPSHOT_BYTES
     }
@@ -617,6 +657,8 @@ class FakeEnforcer : NetworkEnforcer {
         check(!applyFails) { "The firewall helper failed" }
         applied[sandbox] = policy
     }
+
+    override suspend fun change(sandbox: SandboxId, policy: NetworkPolicy.Attached) = apply(sandbox, "", policy)
 
     override suspend fun release(sandbox: SandboxId) {
         applied.remove(sandbox)

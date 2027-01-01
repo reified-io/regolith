@@ -5,6 +5,7 @@ import io.ktor.server.testing.testApplication
 import io.reified.regolith.sdk.RegolithClient
 import io.reified.regolith.server.app.Execs
 import io.reified.regolith.server.app.Health
+import io.reified.regolith.server.app.OrphanHomes
 import io.reified.regolith.server.app.SandboxFiles
 import io.reified.regolith.server.app.SitePublishing
 import io.reified.regolith.server.app.Sandboxes
@@ -29,17 +30,17 @@ const val TEST_TOKEN = "test-token-that-is-long-enough-for-regolith"
 
 /** A complete application over fakes and a real state store in a temporary directory. */
 class TestServer(
-    env: Map<String, String> = emptyMap(),
+    private val env: Map<String, String> = emptyMap(),
     val clock: MutableClock = MutableClock(),
+    val stateDir: Path = Files.createTempDirectory("regolith-test"),
+    val homes: FakeHomes = FakeHomes(),
 ) : AutoCloseable {
 
-    val stateDir: Path = Files.createTempDirectory("regolith-test")
     val config = ServerConfig.fromEnvironment(
         mapOf("REGOLITH_TOKEN" to TEST_TOKEN, "REGOLITH_STATE_DIR" to stateDir.toString()) + env,
         version = "test",
     )
     val runtime = FakeRuntime()
-    val homes = FakeHomes()
     val enforcer = FakeEnforcer()
     val health = Health()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -49,7 +50,8 @@ class TestServer(
     val sandboxes = Sandboxes(store, sessions, homes, publisher, config, clock)
     val execs = Execs(store, sandboxes, runtime, config, clock, scope)
     val files = SandboxFiles(sandboxes, runtime, config)
-    val sites = SitePublishing(sandboxes, runtime, config, publisher, clock)
+    val sites = SitePublishing(sandboxes, runtime, config, publisher, health, clock)
+    val orphans = OrphanHomes(sandboxes, homes, store)
     val sweeper = Sweeper(sandboxes, sessions, execs, sites, clock)
     val services = Services(config, "test", health, sandboxes, sessions, execs, files, sites)
 
@@ -59,6 +61,21 @@ class TestServer(
 
     /** The label the pages role serves this sandbox's site at, once it has published one. */
     fun siteOf(id: SandboxId): String = checkNotNull(sandboxes.require(id).site) { "Sandbox `$id` has published nothing" }.label.value
+
+    /** Starts another server on the homes and the state as they are on the disk this moment, as if this one were killed in it. */
+    suspend fun killed(): TestServer {
+        val copy = Files.createTempDirectory("regolith-test")
+        stateDir.toFile().copyRecursively(copy.toFile(), overwrite = true)
+        close()
+        val next = TestServer(env, clock, copy, homes)
+        next.sandboxes.load()
+        next.orphans.requireNone()
+        next.execs.recover(next.sandboxes.all())
+        next.sites.recover()
+        next.orphans.dropUnfinished()
+
+        return next
+    }
 
     override fun close() {
         scope.cancel()

@@ -33,7 +33,7 @@ sealed interface NetworkPolicy {
             requireValid(cidrs.size + domains.size <= MAX_ENTRIES) { "An allowlist holds at most $MAX_ENTRIES entries" }
 
             for (cidr in cidrs) {
-                requireValid(!PlatformFloor.refuses(cidr)) { "$cidr is never reachable from a sandbox" }
+                requireValid(!PlatformFloor.reserves(cidr)) { "$cidr is never reachable from a sandbox" }
             }
         }
 
@@ -114,11 +114,12 @@ value class Cidr private constructor(val value: String) {
 
 /**
  * Destinations refused to every sandbox whatever its policy: private, shared, loopback, link-local
- * (cloud metadata lives there), benchmarking, multicast and reserved space. The enforcer adds what
+ * (cloud metadata lives there), benchmarking, multicast and reserved space, and the one cloud metadata
+ * service that lives at a public address. The enforcer adds what
  * a list of networks cannot express — the host's own addresses, outbound SMTP and IPv6.
  */
 object PlatformFloor {
-    val refused: List<Cidr> = listOf(
+    private val reserved: List<Cidr> = listOf(
         "0.0.0.0/8",
         "10.0.0.0/8",
         "100.64.0.0/10",
@@ -135,6 +136,16 @@ object PlatformFloor {
         "240.0.0.0/4",
     ).map(Cidr::parse)
 
+    /** Everything refused: reserved space, and azure's host agent, which hands a virtual machine its secrets. */
+    val refused: List<Cidr> = reserved + Cidr.parse("168.63.129.16/32")
+
     /** Whether [cidr] lies entirely inside refused space, so allowing it could never work. */
     fun refuses(cidr: Cidr): Boolean = refused.any { it.contains(cidr) }
+
+    /**
+     * Whether [cidr] lies inside space no record can ever have allowed. What was added to the floor since is
+     * refused to a request and not to a record: one from before must not keep the server from starting, and the
+     * firewall refuses it all the same.
+     */
+    fun reserves(cidr: Cidr): Boolean = reserved.any { it.contains(cidr) }
 }

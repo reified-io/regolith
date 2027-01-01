@@ -90,7 +90,8 @@ Starting a session, under the sandbox's lock:
 3. Take a slot. If none is free, reclaim the longest idle session of a sandbox whose lock is free now:
    a held lock is skipped, never waited for, because its holder may itself be waiting for a slot.
 4. Open the home.
-5. Start the container on that image with an idle entrypoint, attached to the sandbox network. A
+5. Start the container on that image with an idle entrypoint, attached to the sandbox network, in place
+   of any container an earlier start left behind, which went before the home was opened. A
    `none` session is detached again here, before anything runs in it: Docker never connects a
    container started in its own `none` mode to anything afterward, and the policy may change.
 6. Apply the network policy to its address.
@@ -103,8 +104,8 @@ tries the stop again every tick. A container the server forgot would run on with
 
 Nothing of the caller's can run before step 6. Commands only arrive through a lease on a published
 session, and until its policy is applied the container's address matches no policy and reaches
-nothing. If the policy cannot be applied, the container is removed and the request fails; one that
-will not go joins the pool as ending, like any other stop that failed.
+nothing. If the container does not start, or its policy cannot be applied, it is removed and the request
+fails; one that will not go joins the pool as ending, like any other stop that failed.
 
 Homes made, grown or copied side by side each keep back, beside the host reserve, the space the
 others are taking at that moment, since the helper checks for room and takes it under one home's lock
@@ -125,7 +126,10 @@ file operation for its duration. A session with a lease is never reclaimed or st
 background process started by a finished command holds no lease, and ends with its idle session.
 
 **Changing the policy of a running session.** To `none`, the policy is released and the session
-detached. From `none`, the session is attached and the policy applied to its new address. Otherwise
+detached. From `none`, the session is attached and the policy applied to its new address, its processes
+paused from one to the other: the address may be one a session that has just died gave back, whose rules
+are in force until the sweep finds out. A session that cannot be given its rules is ended without its
+processes running again. Otherwise
 the policy is replaced in place. The record is the policy asked for: when the running session cannot
 be given it, the session is stopped with `policy_failed` rather than left on the one it had, and the
 next session starts under the new one or does not start.
@@ -134,12 +138,19 @@ next session starts under the new one or does not start.
 is ended and its lock held until the copy is done, so a command sent meanwhile waits rather than
 attaching the home under the copy. A new sandbox's home made from a snapshot copies the snapshot, not
 the home, so the source sandbox keeps its session: its lock is held only to pin the snapshot, and
-until the copy is done deleting that snapshot or the source sandbox is `conflict`.
+until the copy is done deleting that snapshot or the source sandbox is `conflict`. That home exists
+before its sandbox's record does, so a note of it is on disk first: a server that dies in between deletes
+the unfinished home at its next start instead of taking it for somebody's files.
+
+**Use.** Retention counts from `lastUsedAt`: the last request for the sandbox or, once its session has
+ended, the end of the last work in it. It is written at most once a minute, so after a restart a sandbox is
+kept for at least its idle window, whatever its record says.
 
 **Deleting.** A delete takes two steps, so the commands of the session it ends can record how they
 ended. Under the lock, the sandbox stops admitting work — anything that arrives after is `not_found` —
-and its session ends. Once the leases of that session are closed, the site, the home and the records
-go, under the lock again, and the site last. Once begun, a delete runs to its end whatever cancels its
+and its session ends. Once the leases of that session are closed, the home and the records go, under the
+lock again, and the site after them. An alias is free from the first step on, so a server that dies in
+between can find it on two records, and leaves it to the newer sandbox. Once begun, a delete runs to its end whatever cancels its
 caller; one that fails gives the sandbox back, its home read as released if it was already destroyed,
 and its alias kept only if no create of that alias is under way. A second delete waits for the first.
 A publish still under way when its sandbox goes finds it gone when it comes to record the site, and
@@ -177,8 +188,9 @@ start ──▶ lease session ──▶ docker exec ──▶ pumps: stdout, std
   saying `canceled` or `timed_out`.
 - **Always finished.** Whatever goes wrong while a command is followed, it is let go of, its log is
   finished after its pumps' last frame, and its lease closed. An outcome that cannot be written is kept
-  in memory and answered from there, so the exec never reads as running again; on disk the record stays
-  unfinished and is closed as `server_restarted` at the next start. A command that cannot start leaves
+  in memory and answered from there, so the exec never reads as running again, and the lifecycle sweep
+  tries to write it until it can; on disk the record stays unfinished meanwhile, and a restart closes it
+  as `server_restarted`. A command that cannot start leaves
   neither a record nor a log behind. An exec that cannot be followed never keeps its
   session busy.
 - **Threads.** Each command's two output pumps block a thread each for its whole life. They run on a
@@ -189,19 +201,23 @@ start ──▶ lease session ──▶ docker exec ──▶ pumps: stdout, std
   makes the outcome `exited: oom_killed`, otherwise a grown `max` count makes it `pids_limited`. The
   counters belong to the whole session, so a concurrent command can take the blame for its
   neighbor. A failed read only leaves the reason out.
+- **Environment.** A command gets the sandbox's `env` as it was when its session started, and its own
+  over it. None of it is set on the container, where the server's helpers would take it too.
 - **Signals.** Each exec carries `REGOLITH_EXEC_ID` in its environment. Cancel and timeout send
   SIGTERM, then SIGKILL after a grace period, to every process in the session carrying that marker —
-  detached descendants included. Stopping the session is the backstop for anything that shed the
-  marker.
+  detached descendants included, which get it even when the command itself ended at once. A command that
+  outlives both shed the marker: it is let go of, and stopping the session is what ends it.
 - **Drain window.** A detached child inherits the output pipes and can hold them open forever. After
   the command itself ends, output gets two seconds to drain; then the local client is detached and
-  the log finished. A log that cannot be written any more does not stop the reading: the rest of the
-  pipe is drained and dropped, so the command never stalls on it.
+  the log finished. A log that cannot be written any more does not stop the reading: the rest of both
+  pipes is drained and dropped, so the command never stalls on it, and the log ends at its last whole
+  frame, marked truncated.
 - **Idempotency.** A start with a known key returns the existing exec. Keys are kept with the exec
   record, so they last as long as the record.
 - **Retention.** The last 50 finished execs per sandbox are kept, records and logs.
 - **Restart.** Sessions do not survive a server restart. On startup, unfinished records are closed
-  as `interrupted: server_restarted`, and their logs are cut back to the last whole frame.
+  as `interrupted: server_restarted`, and their logs are cut back to the last whole frame. One past the
+  output cap has lost the tail it held in memory, which its record has said since it got there.
 
 ## The output log
 
@@ -234,12 +250,16 @@ namespace                         the namespace this directory belongs to
 sandboxes/<id>/sandbox.json
 sandboxes/<id>/execs/<exec>.json
 sandboxes/<id>/execs/<exec>.log
+unfinished/<id>                   a home being made from a snapshot, for a sandbox not yet recorded
+unfinished/<id>-<snapshot>        a snapshot being taken, not yet recorded
+publish/<uuid>                    the snapshot of a publish under way
 ```
 
 Each record is the domain model wrapped with a schema number. There are no migrations: changing a
 persisted domain type raises `FileStateStore.SCHEMA`, and a server refuses records of another
 schema. Writes go to a temporary file that is synced, renamed into place, and followed by a sync of
-the directory, so a crash leaves the old record or the new one and never an empty file.
+the directory, so a crash leaves the old record or the new one and never an empty file. A delete removes
+`sandbox.json` first: a directory without one is what a delete cut short left, and goes at the next start.
 
 ## Startup and shutdown
 
@@ -247,17 +267,20 @@ Startup runs its preconditions before the API listens, and any failure exits:
 
 1. Open the state directory: take the lock, check the namespace.
 2. Resolve the helper image.
-3. Load sandboxes; close unfinished exec records.
-4. Initialize the runtime: refuse a Docker host that host firewall rules cannot police (see
-   [security](sandbox-security.md#the-network-floor)), remove containers left by a previous run of
-   this namespace, and ensure the sandbox network exists.
-5. Release home attachments left by a previous run.
-6. Refuse to start while a home exists that no sandbox record claims, or whose name holds no
+3. Load sandboxes.
+4. Refuse to start while a home exists that no sandbox record claims, or whose name holds no
    sandbox id (see [security](sandbox-security.md#homes)); `orphans` resolves the first, and an
-   operator the second.
-7. Install the network floor and start the egress proxy, and prove both with a control listener and
-   a throwaway probe.
-8. Check host storage.
+   operator the second. It comes before anything touches a container, so a server started by mistake on
+   another state directory does not end the sessions of the one that is running.
+5. Close unfinished exec records, and delete the snapshots of publishes cut short.
+6. Initialize the runtime: refuse a Docker host that host firewall rules cannot police (see
+   [security](sandbox-security.md#the-network-floor)) or that cannot hold a container to its limits,
+   remove containers left by a previous run of this namespace, and ensure the sandbox network exists.
+7. Release home attachments left by a previous run, and delete the homes and snapshots it noted as being
+   made and never finished.
+8. Install the network floor and start the egress proxy, and prove both with a control listener and
+   throwaway probes.
+9. Check host storage. Short of it, the server starts and refuses new sessions until there is more.
 
 Then five loops run in the background:
 
@@ -266,7 +289,7 @@ Then five loops run in the background:
 | Lifecycle sweep | 15 s | Ends sessions whose container has exited, stops idle and expired sessions, takes down sites past their term, deletes sandboxes past retention — only the home of one whose site is up |
 | Storage guard | 10 s | Fails the `storage` health check, and with it new sessions, while free space is below the reserve; an upload lands in a home, which takes no host space |
 | CPU guard | 30 s | Stops sessions that burn CPU with nothing of their own running, and idle sessions it could not read on two ticks running |
-| Network guard | 5 min | Re-reads the firewall and repairs drift in place, starting the egress proxy again if it went; a floor it cannot repair is installed again from the start |
+| Network guard | 5 min | Re-reads the firewall and repairs drift in place; a floor it cannot repair is installed again from the start |
 | Egress watch | 10 s | Starts the egress proxy again when it has exited while a session's policy names domains; those sessions reach nothing by name until it is back. A start that fails is not tried again for a minute |
 
 Once, alongside them, the server pulls every image in its catalog. A session start would pull what
@@ -283,8 +306,10 @@ check reports healthy again only once the floor is installed. Only a floor that 
 re-established either latches the `network` health check to failing; the latch does not clear on its
 own.
 
-On shutdown the API stops accepting requests, running execs are marked `server_restarted`, and every
-session is stopped.
+On shutdown the API stops accepting requests, every session is stopped, side by side, and the commands
+that ran in them are given fifteen seconds to be recorded as `interrupted: server_restarted` before the
+state lock is let go of; the next start closes whatever record that left.
+`compose.yaml` gives all that two minutes, where Docker's own ten seconds could cut it short.
 
 ## Commands
 
@@ -298,7 +323,7 @@ The server image runs one program, which takes a command:
 | `doctor` | Checks the host against every startup precondition and prints each check with its fix; exits 1 if one would stop the server |
 | `orphans` | Lists homes that no sandbox record claims, homes whose name holds no sandbox id, and sites the pages role serves for no record |
 | `orphans adopt` | Gives each orphaned home a record again: default settings, its own size, label `regolith.adopted=true` |
-| `orphans delete` | Deletes orphaned homes and their files, and takes orphaned sites down |
+| `orphans delete` | Deletes orphaned homes and their files, and takes orphaned sites down. When the state directory records no sandbox at all, which a wrong one does not either, it has to be `orphans delete all` |
 
 `doctor` changes nothing — no rule, no loop attachment, no pull, no lock — so it can run beside a
 live server. It checks:
@@ -315,7 +340,8 @@ live server. It checks:
 
 `orphans` reads records off disk and takes no lock, so it answers beside a running server.
 `orphans adopt` and `orphans delete` write records, so they take the state lock and need the server
-stopped.
+stopped. The lock is the state directory's, so they also refuse while any container of the namespace
+runs: then a server is running, on another directory.
 
 ## Pages
 

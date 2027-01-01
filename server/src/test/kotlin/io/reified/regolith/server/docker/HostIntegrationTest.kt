@@ -161,11 +161,12 @@ class HostIntegrationTest {
                 }
                 sessions.withLease(domains) { provesDomains() }
 
-                // a proxy that went is started again by the guard's check, with the table of every live session.
+                // a proxy that went leaves the floor whole, and is started again with the table of every live session.
                 docker.run(listOf("rm", "--force", "$namespace-egress")).requireOk("taking the egress proxy away")
                 // the client attached to it notices a moment after the container is gone.
                 delay(2.seconds)
-                assertTrue(firewall.verifyAndRepair(), "a proxy that went is started again")
+                assertTrue(firewall.verifyAndRepair(), "the floor does not hang on the proxy")
+                firewall.reviveProxy()
                 sessions.withLease(domains) { provesDomains() }
 
                 val offline = sandbox.copy(network = NetworkPolicy.None)
@@ -259,6 +260,7 @@ class HostIntegrationTest {
 
                 // another sandbox's home made from it, larger than the home it came from.
                 sessions.stop(name, StopReason.STOPPED)
+
                 homes.clone(name, snapshot, twin, 512)
                 val copy = sandbox.copy(id = twin, resources = sandbox.resources.copy(homeMb = 768))
                 sessions.withLease(copy) {

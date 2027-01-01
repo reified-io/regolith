@@ -11,7 +11,7 @@ import kotlin.test.assertTrue
 class OrphanHomesTest {
     private val lost = SandboxId.random()
 
-    private fun TestServer.orphans() = OrphanHomes(sandboxes, homes)
+    private fun TestServer.orphans() = orphans
 
     @Test
     fun `a home without a record stops startup and names the way out`() = runBlocking {

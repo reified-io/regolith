@@ -61,7 +61,7 @@ class DockerCli(private val binary: String) {
     }
 
     companion object {
-        private const val DEFAULT_MAX_STDOUT = 4 * 1024 * 1024
+        const val DEFAULT_MAX_STDOUT = 4 * 1024 * 1024
         private const val MAX_STDERR = 16 * 1024
 
         /**

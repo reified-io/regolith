@@ -9,6 +9,7 @@ import io.reified.regolith.server.domain.requireValid
 import io.reified.regolith.server.ports.ByteRange
 import io.reified.regolith.server.ports.HomeUsage
 import io.reified.regolith.server.ports.SandboxRuntime
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -69,7 +70,7 @@ class SandboxFiles(
         val max = requireDeclared(declaredBytes)
 
         // no storage gate here: the body lands in the home, a disk of its own size, and takes no host space.
-        return sandboxes.withLease(id) { runtime.write(id, resolvePath(path), source, max) }
+        return sandboxes.withLease(id) { runtime.write(id, resolvePath(path), whole(source, declaredBytes), max) }
     }
 
     suspend fun delete(id: SandboxId, path: String, recursive: Boolean) =
@@ -89,10 +90,14 @@ class SandboxFiles(
     suspend fun writeArchive(id: SandboxId, path: String, source: InputStream, declaredBytes: Long?) {
         val max = requireDeclared(declaredBytes)
 
-        sandboxes.withLease(id) { runtime.writeArchive(id, resolvePath(path), source, max) }
+        sandboxes.withLease(id) { runtime.writeArchive(id, resolvePath(path), whole(source, declaredBytes), max) }
     }
 
     suspend fun homeUsage(id: SandboxId): HomeUsage = sandboxes.withLease(id) { runtime.homeUsage(id) }
+
+    // a connection that breaks ends its body like one that was sent in full, and a fragment must never pass
+    // for the file.
+    private fun whole(source: InputStream, declaredBytes: Long?): InputStream = declaredBytes?.let { DeclaredBody(source, it) } ?: source
 
     private fun requireDeclared(declaredBytes: Long?): Long {
         val max = config.limits.maxFileBytes
@@ -103,5 +108,19 @@ class SandboxFiles(
 
     private companion object {
         const val MAX_ENTRIES = 10_000
+    }
+}
+
+/** A request body of [declared] bytes, whose end before the last of them is a failure rather than an end. */
+private class DeclaredBody(source: InputStream, private val declared: Long) : FilterInputStream(source) {
+    private var received = 0L
+
+    override fun read(): Int = super.read().also { if (it < 0) ended() else received++ }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        super.read(buffer, offset, length).also { if (it < 0) ended() else received += it }
+
+    private fun ended() {
+        requireValid(received >= declared) { "The body ended after $received of the $declared bytes it was said to have" }
     }
 }

@@ -1,5 +1,7 @@
 package io.reified.regolith.server.output
 
+import java.io.OutputStream
+import java.io.IOException
 import io.reified.regolith.server.domain.RegolithError
 import java.nio.file.Files
 import java.nio.file.Path
@@ -92,5 +94,46 @@ class OutputLogTest {
         Files.write(file, Files.readAllBytes(file).copyOf(writer.end.toInt() - 3))
 
         assertEquals(firstEnd, OutputLog.validEnd(file))
+    }
+
+    @Test
+    fun `an offset inside a frame is refused wherever in it the offset falls`() {
+        val writer = write { append(FrameKind.STDOUT, "only one frame".encodeToByteArray()) }
+
+        for (offset in 1 until writer.end) {
+            assertFailsWith<RegolithError.Invalid>("offset $offset") { OutputLog.read(file, offset, writer.end, Int.MAX_VALUE) }
+        }
+    }
+
+    @Test
+    fun `a log whose disk fills up ends at its last whole frame and says it was cut`() {
+        val disk = Files.newOutputStream(file)
+        var room = 40
+        val out = object : OutputStream() {
+            override fun write(byte: Int) = error("not used")
+
+            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                disk.write(bytes, offset, minOf(length, room))
+                room -= length
+                if (room < 0) throw IOException("No space left on device")
+            }
+        }
+        val writer = OutputLogWriter(out, 1024 * 1024, 4096)
+        writer.append(FrameKind.STDOUT, "the first line".encodeToByteArray())
+        assertFailsWith<IOException> { writer.append(FrameKind.STDERR, "a line there is no room for".encodeToByteArray()) }
+        writer.append(FrameKind.STDOUT, "after".encodeToByteArray())
+        writer.finish()
+
+        assertEquals("the first line", OutputLog.read(file, 0, writer.end, Int.MAX_VALUE).single().text)
+        assertTrue(writer.truncated)
+    }
+
+    @Test
+    fun `output that reached the tail without losing any is whole`() {
+        val line = "x".repeat(100).encodeToByteArray()
+        val writer = write(maxBytes = 10_000, tailBytes = 4096) { repeat(80) { append(FrameKind.STDOUT, line) } }
+
+        assertEquals(8000, OutputLog.read(file, 0, writer.end, Int.MAX_VALUE).sumOf { it.text.length })
+        assertEquals(false, writer.truncated)
     }
 }
