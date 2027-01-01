@@ -21,7 +21,10 @@ import kotlin.time.TimeSource
 public class Exec internal constructor(private val client: RegolithClient, sandboxPath: String, public val id: String) {
     private val path = "$sandboxPath/execs/$id"
 
-    /** Current state; with [waitSeconds] the server holds the request until the exec finishes or the wait ends. */
+    /**
+     * Current state; with [waitSeconds] the server holds the request until the exec finishes or the wait ends,
+     * for at most its own ceiling of 30 seconds. [await] waits for as long as it takes.
+     */
     public suspend fun info(waitSeconds: Int = 0): ExecInfo =
         client.call(HttpMethod.Get, path, ExecInfo.serializer(), timeoutFor(waitSeconds)) {
             if (waitSeconds > 0) url.parameters.append("waitSeconds", waitSeconds.toString())
@@ -68,10 +71,9 @@ public class Exec internal constructor(private val client: RegolithClient, sandb
      * again later, in one call.
      *
      * This is the read for a caller working to a deadline of its own, such as one answering a person
-     * while the command keeps going. Each page asks the server to wait with what is left of [budget], and
-     * a page that comes back empty ends the read: the server waited its share, so asking again would only
-     * spin against it. Whatever did not fit is read by the next call from [OutputSoFar.nextOffset]; use
-     * [output] instead to follow an exec to its end with no deadline.
+     * while the command keeps going. Each page asks the server to wait, for no longer than what is left of
+     * [budget], until all of it is spent. Whatever did not fit is read by the next call from
+     * [OutputSoFar.nextOffset]; use [output] instead to follow an exec to its end with no deadline.
      *
      * [maxChars] is where this stops asking for more, not a cut: a page carries at least one whole frame,
      * so the last one can take the text past it. Nothing is dropped, because [OutputSoFar.nextOffset]
@@ -85,18 +87,18 @@ public class Exec internal constructor(private val client: RegolithClient, sandb
         var gapped = false
 
         while (true) {
-            val left = (budget - started.elapsedNow()).inWholeSeconds.toInt().coerceAtLeast(0)
+            val wait = (budget - started.elapsedNow()).inWholeSeconds.coerceIn(0, POLL_WAIT_SECONDS.toLong()).toInt()
             val room = maxChars - text.length
-            val page = readOutput(next, left, room)
+            val page = readOutput(next, wait, room)
             page.frames.forEach { frame ->
                 if (frame.kind == OutputKind.GAP) gapped = true else text.append(frame.text)
             }
             next = page.nextOffset
-            // the server holds a page for its whole wait, so an empty one means nothing more came in time
-            val more = !page.complete && page.frames.isNotEmpty()
-            if (!more || left == 0 || text.length >= maxChars) {
+            if (page.complete || wait == 0 || text.length >= maxChars) {
                 return OutputSoFar(text.toString(), next, page.complete, gapped, page.exec)
             }
+            // a server that answers an empty page without its wait must not turn this into a spin.
+            if (page.frames.isEmpty()) delay(minOf(IDLE_PAUSE, (budget - started.elapsedNow()).coerceAtLeast(Duration.ZERO)))
         }
     }
 

@@ -1,5 +1,7 @@
 package io.reified.regolith.sdk
 
+import kotlin.time.Duration
+import kotlin.test.assertTrue
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -156,6 +158,35 @@ class RegolithClientTest {
             client.refreshInfo()
 
             assertEquals(2, reads)
+        }
+    }
+
+    @Test
+    fun `an answer that is not a server's is a refusal a caller already handles`() = runBlocking<Unit> {
+        for (status in listOf(HttpStatusCode.OK, HttpStatusCode.BadGateway)) {
+            RegolithClient("http://localhost", "test-token", HttpClient(MockEngine { respond("<html>gateway</html>", status) })).use { client ->
+                assertEquals("http_${status.value}", assertFailsWith<RegolithException> { client.health() }.code)
+                assertEquals("http_${status.value}", assertFailsWith<RegolithException> { client.info() }.code)
+            }
+        }
+    }
+
+    // the server holds no request longer than its own ceiling, so one long wait is several requests.
+    @Test
+    fun `a read within a budget asks again until the command ends, however long the budget`() = runBlocking {
+        val waits = mutableListOf<String?>()
+        val engine = MockEngine { request ->
+            waits += request.url.parameters["waitSeconds"]
+            val complete = waits.size == 3
+            val status = if (complete) "finished" else "running"
+            respond(STARTED.replace("\"complete\":false", "\"complete\":$complete").replace("\"running\"", "\"$status\""))
+        }
+
+        RegolithClient("http://localhost", "test-token", HttpClient(engine)).use { client ->
+            val read = client.sandbox(SANDBOX).exec(EXEC).readWithin(budget = Duration.INFINITE, maxChars = 100)
+
+            assertTrue(read.complete)
+            assertEquals(listOf<String?>("20", "20", "20"), waits)
         }
     }
 }

@@ -70,8 +70,8 @@ public class Sandbox internal constructor(private val client: RegolithClient, pu
         Exec(client, path, begin(request, idempotencyKey, waitSeconds = 0).exec.id)
 
     /**
-     * Starts a command, waits up to [waitSeconds] for it to finish, and returns its first page of output: a
-     * short command is done in one round trip. Read on from [OutputPage.nextOffset] with [exec] unless
+     * Starts a command, waits up to [waitSeconds] for it to finish — the server holds no request longer than 30
+     * seconds — and returns its first page of output: a short command is done in one round trip. Read on from [OutputPage.nextOffset] with [exec] unless
      * [OutputPage.complete] says there is nothing more.
      */
     public suspend fun startExec(request: ExecRequest, waitSeconds: Int, idempotencyKey: String? = null): OutputPage {
@@ -94,6 +94,9 @@ public class Sandbox internal constructor(private val client: RegolithClient, pu
     /**
      * Runs a command to its end and collects its output, keeping at most [maxOutputChars] characters
      * of each stream; the rest is counted in [ExecResult.truncated] rather than held in memory.
+     *
+     * Canceling this call, a `withTimeout` around it included, stops the waiting and not the command, which runs
+     * on to its own timeout. Give the command one in [request], or use [startExec] for a handle to cancel.
      */
     public suspend fun run(request: ExecRequest, idempotencyKey: String? = null, maxOutputChars: Int = DEFAULT_MAX_OUTPUT_CHARS): ExecResult {
         val stdout = BoundedText(maxOutputChars)
@@ -141,7 +144,7 @@ public class Sandbox internal constructor(private val client: RegolithClient, pu
      * publishing then is a new site at a new address.
      */
     public suspend fun publish(directory: String, until: Instant? = null): PublishedSite =
-        client.call(HttpMethod.Post, "$path/site", PublishedSite.serializer()) {
+        client.call(HttpMethod.Post, "$path/site", PublishedSite.serializer(), RegolithClient.PUBLISH_TIMEOUT_MILLIS) {
             with(client) { jsonBody(PublishRequest.serializer(), PublishRequest(directory, until)) }
         }
 
@@ -267,8 +270,9 @@ public class SandboxFiles internal constructor(private val client: RegolithClien
     public suspend fun usage(): HomeUsage = client.call(HttpMethod.Get, "$sandboxPath/files/usage", HomeUsage.serializer())
 
     /**
-     * A directory as a tar archive, written by the sandbox user, of at most the server's `maxFileBytes`;
-     * one larger is refused while it streams.
+     * A directory as a tar archive, written by the sandbox user, of at most the server's `maxFileBytes`. How
+     * large one is shows only while it streams, so one larger breaks off and ends in a
+     * [RegolithConnectionException].
      */
     public suspend fun readArchive(path: String): ByteArray = client.stream(
         HttpMethod.Get,

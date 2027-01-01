@@ -27,7 +27,6 @@ import io.reified.regolith.protocol.SandboxPage
 import io.reified.regolith.protocol.ServerInfo
 import kotlinx.coroutines.delay
 import kotlinx.serialization.KSerializer
-import kotlinx.serialization.SerializationException
 import java.io.IOException
 import java.nio.channels.UnresolvedAddressException
 import kotlin.time.Duration
@@ -42,7 +41,8 @@ import kotlin.time.Duration.Companion.seconds
  * never followed, so the bearer token cannot be relayed to another origin.
  *
  * Every operation fails in one of two ways: [RegolithException] when the server answered with a
- * refusal, and [RegolithConnectionException] when no answer came, whichever engine [httpClient] runs.
+ * refusal, or with something that is no answer of a Regolith server, and [RegolithConnectionException]
+ * when no whole answer came, whichever engine [httpClient] runs.
  */
 public class RegolithClient(
     baseUrl: String,
@@ -127,8 +127,7 @@ public class RegolithClient(
 
     /** Health, readable with a failing status too: a failing server answers 503 with the same body. */
     public suspend fun health(): HealthInfo = exchange {
-        val response = http.request("$base/v1/health") { method = HttpMethod.Get }
-        RegolithJson.lenient.decodeFromString(HealthInfo.serializer(), response.bodyAsText())
+        decoded(HealthInfo.serializer(), http.request("$base/v1/health") { method = HttpMethod.Get })
     }
 
     override fun close() {
@@ -153,7 +152,22 @@ public class RegolithClient(
                 accept(ContentType.Application.Json)
                 configure()
             }
-            RegolithJson.lenient.decodeFromString(response, result.bodyAsText())
+            decoded(response, result)
+        }
+    }
+
+    /** The body of [response], or a [RegolithException] when it is not what this client was told to expect. */
+    private suspend fun <T> decoded(serializer: KSerializer<T>, response: HttpResponse): T {
+        val text = response.bodyAsText()
+
+        return try {
+            RegolithJson.lenient.decodeFromString(serializer, text)
+        } catch (_: IllegalArgumentException) {
+            throw RegolithException(
+                response.status.value,
+                "http_${response.status.value}",
+                "Not an answer this client understands, from something in front of the server or a server of another version: ${text.take(MAX_ERROR_CHARS)}",
+            )
         }
     }
 
@@ -203,7 +217,7 @@ public class RegolithClient(
             }
         }
     } catch (e: BodyBroken) {
-        throw RegolithConnectionException(checkNotNull(e.cause))
+        throw RegolithConnectionException("The answer broke off before its end: the server cut it short, as it does one past a size limit, or the connection was lost", checkNotNull(e.cause))
     }
 
     /** A body that broke off after its answer began; carried past the retry, which must not see it. */
@@ -236,7 +250,12 @@ public class RegolithClient(
     private fun HttpRequestBuilder.authorized(method: HttpMethod, timeoutMillis: Long, configure: HttpRequestBuilder.() -> Unit) {
         this.method = method
         bearerAuth(token)
-        timeout { requestTimeoutMillis = timeoutMillis }
+        // the wait between two packets too: an answer the server holds back is quiet for all of its wait, and
+        // some engines give up on a quiet connection much sooner on their own.
+        timeout {
+            requestTimeoutMillis = timeoutMillis
+            socketTimeoutMillis = timeoutMillis
+        }
         // called through its name: a bare build() would resolve to the builder's own build method.
         configure()
     }
@@ -252,8 +271,6 @@ public class RegolithClient(
         val retryAfter = response.headers[HttpHeaders.RetryAfter]?.trim()?.toLongOrNull()?.seconds
         val body = try {
             RegolithJson.lenient.decodeFromString(ErrorBody.serializer(), text)
-        } catch (_: SerializationException) {
-            null
         } catch (_: IllegalArgumentException) {
             null
         }
@@ -270,6 +287,9 @@ public class RegolithClient(
 
         // a call that copies a home waits for the copy, which runs at the speed of the server's disk.
         const val COPY_TIMEOUT_MILLIS = 30 * 60_000L
+
+        // a publish sends every new file of the site to the pages role before it answers.
+        const val PUBLISH_TIMEOUT_MILLIS = 15 * 60_000L
         const val MAX_ERROR_CHARS = 500
         const val ATTEMPTS = 3
         val RETRY_PAUSE = 500.milliseconds
@@ -291,9 +311,10 @@ public class RegolithException(
 ) : RuntimeException("$code: $detail")
 
 /**
- * No answer came from the server: it could not be reached, or it did not respond in time. The message
- * never names the server's address, so it can be shown as it is; [cause] holds what the HTTP engine
- * threw.
+ * No whole answer came from the server: it could not be reached, it did not respond in time, or what it
+ * was sending broke off. The message never names the server's address, so it can be shown as it is;
+ * [cause] holds what the HTTP engine threw.
  */
-public class RegolithConnectionException(cause: Throwable) :
-    IOException("No answer from the Regolith server: it could not be reached or did not respond in time", cause)
+public class RegolithConnectionException internal constructor(message: String, cause: Throwable) : IOException(message, cause) {
+    public constructor(cause: Throwable) : this("No answer from the Regolith server: it could not be reached or did not respond in time", cause)
+}
